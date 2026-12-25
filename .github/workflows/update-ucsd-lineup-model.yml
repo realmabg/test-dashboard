@@ -1,8 +1,6 @@
 name: Update UCSD lineup model data
 
 on:
-  schedule:
-    - cron: "50 11 * * *"
   workflow_dispatch:
 
 permissions:

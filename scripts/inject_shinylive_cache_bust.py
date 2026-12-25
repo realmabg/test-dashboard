@@ -12,15 +12,6 @@ CACHE_BUST_TEMPLATE = """
     <script>
       (function() {{
         var buildId = "{build_id}";
-        var storageKey = "ncaa-dashboard-build-id";
-        var priorBuild = null;
-        try {{
-          priorBuild = localStorage.getItem(storageKey);
-        }} catch (err) {{
-          priorBuild = null;
-        }}
-        var needsRefresh = priorBuild !== buildId;
-
         window.__DASHBOARD_BUILD_ID__ = buildId;
 
         var originalFetch = window.fetch ? window.fetch.bind(window) : null;
@@ -50,47 +41,6 @@ CACHE_BUST_TEMPLATE = """
           }};
         }}
 
-        if (!needsRefresh) {{
-          return;
-        }}
-
-        function done() {{
-          try {{
-            localStorage.setItem(storageKey, buildId);
-          }} catch (err) {{}}
-          window.location.replace(window.location.pathname + "?v=" + encodeURIComponent(buildId));
-        }}
-
-        var unregisterPromise = Promise.resolve();
-        if ("serviceWorker" in navigator && navigator.serviceWorker.getRegistrations) {{
-          unregisterPromise = navigator.serviceWorker.getRegistrations()
-            .then(function(registrations) {{
-              return Promise.all(registrations.map(function(reg) {{
-                return reg.unregister();
-              }}));
-            }})
-            .catch(function() {{ return []; }});
-        }}
-
-        unregisterPromise
-          .then(function() {{
-            if (!("caches" in window) || !window.caches.keys) {{
-              return [];
-            }}
-            return window.caches.keys().then(function(keys) {{
-              return Promise.all(
-                keys
-                  .filter(function(key) {{
-                    return key.toLowerCase().indexOf("shinylive") >= 0;
-                  }})
-                  .map(function(key) {{
-                    return window.caches.delete(key);
-                  }})
-              );
-            }});
-          }})
-          .catch(function() {{ return []; }})
-          .finally(done);
       }})();
     </script>
 """
@@ -104,7 +54,7 @@ def main() -> None:
     index_path = Path(sys.argv[1])
     build_id = sys.argv[2]
 
-    html = index_path.read_text()
+    html = index_path.read_text().replace("<title>Shiny App</title>", "<title>Player Dashboard · Adrian Kong</title>")
     script_tag = '<script\n      src="./shinylive/load-shinylive-sw.js"\n      type="module"\n    ></script>'
     if script_tag not in html:
         print("could not find shinylive service worker loader tag", file=sys.stderr)

@@ -1,2 +1,18 @@
-# ncaa-player-dashboard
-Player Dashboard for NCAA D1, D2 &amp; D3 Players
+# Player Dashboard staging
+
+This is the public test site for Adrian Kong’s college basketball dashboard. It adapts the shared [NCAA dashboard](https://github.com/Siddhu-S/ncaa-player-dashboard) from revision 084b053. Deployments here do not publish to the personal or shared dashboard.
+
+Ratings reads the shared ratings-data feed on page load. Division I stats and projections use published snapshots with separate dates. Division II and III are 2025–26 archives. The Watchlist, Tracker and Player Mold settings are scoped to the current browser tab.
+
+## Building the site
+
+The Pages workflow stages only the runtime files listed in scripts/prepare_public.py. The archived lineup tool and its data must stay outside that export. Use a fresh output directory for each build.
+
+```sh
+python scripts/prepare_public.py build/public
+python scripts/test_public_dashboard.py build/public
+shinylive export build/public build/site
+python scripts/inject_shinylive_cache_bust.py build/site/index.html "$(git rev-parse HEAD)"
+```
+
+For a conference comparison, open a Division I player, select Historical comps, then select the following season’s conference. The match uses normalized player names and consecutive seasons. Ambiguous next-season names are excluded. A player can stay at the same school or transfer.

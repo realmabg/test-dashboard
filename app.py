@@ -1,22 +1,44 @@
-from shiny import App, ui, reactive, render
+from shiny import App, ui, reactive, render, req
 import asttokens  # noqa: F401 - direct import lets Shinylive install this transitive dependency.
 from shinywidgets import output_widget, render_widget
 import plotly.graph_objects as go
 import pandas as pd
 import numpy as np
+from functools import lru_cache
+from os import environ
 from pathlib import Path
 import html
 import json
 import math
 import re
-from urllib.parse import quote
 
 from data_engine import (
-    load_data, load_d1_data,
+    load_data,
     POS_COLOR, POS_LABEL, POSITIONS, CLASSES, height_str,
+)
+from pages.division_i.core_v3 import score_current_players
+from pages.division_i.data import load_division_i
+from pages.division_i.view import make_division_i_tab, snapshot_note
+from pages.historical_players.data import (
+    load_historical_neighbors, load_historical_player_index, load_historical_scores,
+)
+from pages.historical_players.view import make_historical_beta_tab
+from pages.source_dates import dashboard_source_dates
+from pages.triton_zone.scoring import (
+    TRITON_DEFAULT_WEIGHTS, TRITON_SPECIAL_ARCHETYPES, TRITON_SPECIAL_CRITERIA,
+    TRITON_ZONE_METRICS, add_triton_columns, build_triton_spreads,
+    compute_triton_frame, compute_triton_special,
+)
+from pages.triton_zone.view import make_triton_tab
+from ratings.page.ratings_tab import (
+    CSV_URL as RATINGS_CSV_URL, ratings_tab_server, ratings_tab_ui, ratings_watchlist_player,
 )
 
 HERE = Path(__file__).parent
+D1_PREVIEW_SNAPSHOT = environ.get("D1_PREVIEW_SNAPSHOT")
+D1_CURRENT_SEASON = 2027
+D1_SNAPSHOT = D1_PREVIEW_SNAPSHOT or str(HERE / "data" / "current" / "division-i-2027.csv")
+D1_SEASON_LABEL = f"{D1_CURRENT_SEASON - 1}–{D1_CURRENT_SEASON % 100:02}"
 BUNDLED_CURRENT_D2_SCHEMA_PATH = HERE / "current_d2_all_players_10mpg_dashboard_schema.csv"
 D2_SCHEMA_RELATIVE_PATH = (
     Path("former_D2_player_comparison")
@@ -27,38 +49,17 @@ D2_SCHEMA_RELATIVE_PATH = (
 )
 LEGACY_D2_PATH = HERE / "d2_data_cleaned.csv"
 CORE_V3_MEMBERSHIPS_PATH = HERE / "core_v3_memberships.csv"
-CORE_V3_UNSTABLE_PATH = HERE / "core_v3_under150_unstable_scores_2026.csv"
-HISTORICAL_NEIGHBORS_RELATIVE_PATHS = {
-    "all": Path("historical_comps_output") / "d1_historical_neighbors_2026_prior_all.csv",
-    "big_west_next_year": (
-        Path("historical_comps_output") / "d1_historical_neighbors_2026_prior_big_west_next_year.csv"
-    ),
-}
-HISTORICAL_SCORE_RELATIVE_PATH = (
-    Path("historical_comps_output") / "d1_historical_category_scores.csv"
-)
-HISTORICAL_CURRENT_SCORE_RELATIVE_PATH = (
-    Path("historical_comps_output") / "d1_historical_current_category_scores_2026.csv"
-)
-HISTORICAL_PLAYER_INDEX_RELATIVE_PATH = (
-    Path("historical_comps_output") / "d1_historical_player_index.csv"
-)
+CORE_V3_UNSTABLE_PATH = HERE / f"core_v3_under150_unstable_scores_{D1_CURRENT_SEASON}.csv"
 HISTORICAL_TABLE_LIMIT = 25
 HISTORICAL_CURRENT_COMP_LIMIT = 5
 HISTORICAL_CURRENT_COMP_MIN_MPG = 10.0
-HISTORICAL_BETA_ARCHETYPES = ["PG / Combo", "2-4 Wing", "F/C Stretch"]
 TRITON_TRACKER_DEFAULT_IDEALS = [
     {"player_name": "Hayden Gray", "team": "UC San Diego", "year": 2025},
     {"player_name": "Aniwaniwa Tait-Jones", "team": "UC San Diego", "year": 2025},
-    {"player_name": "Tyler McGhie", "team": "UC San Diego", "year": 2025},
-]
-SIMILARITY_BETA_MOVEMENT = [
-    [1, 0, -2, 2, -1],
-    [0, 2, -1, 1, 0],
-    [2, -1, 0, -2, 1],
+    {"player_name": "Jake Hall", "team": "New Mexico", "year": 2026},
 ]
 HISTORICAL_CURRENT_COMP_CACHE = {}
-LIVE_BUILD_STAMP = "TEST BUILD 09-03-2026 · triton-tracker"
+LIVE_BUILD_STAMP = "Player Dashboard"
 
 
 def resolve_current_d2_schema_path():
@@ -79,236 +80,18 @@ def resolve_core_v3_unstable_path():
     return CORE_V3_UNSTABLE_PATH if CORE_V3_UNSTABLE_PATH.exists() else None
 
 
-def _csv_variants(relative_path: Path):
-    """The historical comps tables ship gzipped -- plain CSVs of them push the
-    shinylive export past GitHub's 100 MB file limit, so the Pages rebuild
-    cannot commit docs/. pandas reads .csv.gz by extension, so preferring the
-    gzipped sibling is the only change the read sites need; the plain name is
-    still accepted for checkouts that carry the uncompressed files."""
-    return (relative_path.with_suffix(relative_path.suffix + ".gz"), relative_path)
-
-
-def resolve_historical_neighbors_path(pool_key: str = "all"):
-    relative_path = HISTORICAL_NEIGHBORS_RELATIVE_PATHS.get(
-        pool_key, HISTORICAL_NEIGHBORS_RELATIVE_PATHS["all"]
-    )
-    for variant in _csv_variants(relative_path):
-        direct = HERE.parent / variant
-        if direct.exists():
-            return direct
-        for base in (HERE, *HERE.parents):
-            candidate = base / variant
-            if candidate.exists():
-                return candidate
-    return None
-
-
-def _resolve_optional_relative_path(relative_path: Path):
-    for variant in _csv_variants(relative_path):
-        direct = HERE / variant
-        if direct.exists():
-            return direct
-        parent_direct = HERE.parent / variant
-        if parent_direct.exists():
-            return parent_direct
-        for base in (HERE, *HERE.parents):
-            candidate = base / variant
-            if candidate.exists():
-                return candidate
-    return None
-
-
-def resolve_historical_score_path():
-    current_only = _resolve_optional_relative_path(HISTORICAL_CURRENT_SCORE_RELATIVE_PATH)
-    if current_only is not None:
-        return current_only
-    return _resolve_optional_relative_path(HISTORICAL_SCORE_RELATIVE_PATH)
-
-
-def resolve_historical_player_index_path():
-    return _resolve_optional_relative_path(HISTORICAL_PLAYER_INDEX_RELATIVE_PATH)
-
-
-
-
-def load_historical_neighbors(pool_key: str = "all"):
-    path = resolve_historical_neighbors_path(pool_key)
-    if path is None:
-        return pd.DataFrame()
-    df = pd.read_csv(path)
-    text_cols = [
-        "target_player_name",
-        "target_team",
-        "match_player_name",
-        "match_team",
-        "match_conf",
-    ]
-    for col in text_cols:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str).str.strip()
-    return df
-
-
-def load_historical_scores():
-    path = resolve_historical_score_path()
-    if path is None:
-        return pd.DataFrame()
-    df = pd.read_csv(path)
-    text_cols = ["season_player_id", "player_name", "team", "conf"]
-    numeric_cols = [
-        "year",
-        "GP",
-        "mins_per_game",
-        "height_inches",
-        "eFG",
-        "FT_pct",
-        "3P_pct",
-        "3P_per_100_team_pos",
-        "AST_TOV",
-        "AST_pct",
-        "Blk_pct",
-        "DRB_pct",
-        "FTR",
-        "ORB_pct",
-        "Stl_pct",
-        "TOV_pct",
-        "assisted_fg_pct",
-        "personal_fouls_per_40",
-        "rim_assisted_pct",
-        "rim_pct",
-        "rim_share",
-        "mid_pct",
-        "mid_share",
-        "dunk_pct",
-        "dunk_share",
-        "stops_per_40",
-        "three_assisted_pct",
-        "three_share",
-        "usg",
-        "workload_score",
-        "shot_style_score",
-        "spacing_score",
-        "rim_finishing_score",
-        "rebounding_score",
-        "defense_score",
-        "ballhandling_score",
-        "height_score",
-        "workload_grade",
-        "shot_style_grade",
-        "spacing_grade",
-        "rim_finishing_grade",
-        "rebounding_grade",
-        "defense_grade",
-        "ballhandling_grade",
-        "height_grade",
-    ]
-    for col in text_cols:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str).str.strip()
-    for col in numeric_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
-
-
-def load_historical_player_index():
-    path = resolve_historical_player_index_path()
-    if path is None:
-        return pd.DataFrame()
-    df = pd.read_csv(path)
-    text_cols = [
-        "season_player_id",
-        "player_name",
-        "team",
-        "conf",
-        "class",
-        "role",
-        "pos",
-        "archetype",
-        "height",
-    ]
-    numeric_cols = [
-        "year",
-        "GP",
-        "mins_per_game",
-        "pts_per_game",
-        "ast_per_game",
-        "treb_per_game",
-        "bpm",
-        "height_inches",
-        "eFG",
-        "FT_pct",
-        "3P_pct",
-        "3P_per_100_team_pos",
-        "AST_TOV",
-        "AST_pct",
-        "Blk_pct",
-        "DRB_pct",
-        "FTR",
-        "ORB_pct",
-        "Stl_pct",
-        "TOV_pct",
-        "assisted_fg_pct",
-        "personal_fouls_per_40",
-        "rim_assisted_pct",
-        "rim_pct",
-        "rim_share",
-        "mid_pct",
-        "mid_share",
-        "dunk_pct",
-        "dunk_share",
-        "stops_per_40",
-        "three_assisted_pct",
-        "three_share",
-        "usg",
-        "workload_score",
-        "shot_style_score",
-        "spacing_score",
-        "rim_finishing_score",
-        "rebounding_score",
-        "defense_score",
-        "ballhandling_score",
-        "height_score",
-        "workload_grade",
-        "shot_style_grade",
-        "spacing_grade",
-        "rim_finishing_grade",
-        "rebounding_grade",
-        "defense_grade",
-        "ballhandling_grade",
-        "height_grade",
-    ]
-    for col in text_cols:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str).str.strip()
-    for col in numeric_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    if "year" in df.columns:
-        df = df[df["year"].lt(D1_CURRENT_SEASON)].copy()
-    return df
-
-
-
 D2 = load_data(
     str(resolve_current_d2_schema_path()),
     id_prefix="d2p",
     min_mpg=10,
 )
-D1 = load_d1_data(
-    str(HERE / "mbb_with_pca_all_players_2026_with_pbp.csv"),
-    id_prefix="d1p",
-    transfer_path=str(HERE / "transfer_portal_cache.csv"),
-    recruiting_path=str(HERE / "recruiting_rankings_cache.csv"),
-)
+D1 = load_division_i(HERE, snapshot=D1_SNAPSHOT, season=D1_CURRENT_SEASON)
 D3 = load_data(str(HERE / "d3_data_cleaned.csv"),          id_prefix="d3p")
 HISTORICAL_NEIGHBORS = {
-    "all": load_historical_neighbors("all"),
-    "big_west_next_year": load_historical_neighbors("big_west_next_year"),
+    "all": load_historical_neighbors(D1_CURRENT_SEASON, "all"),
 }
-D1_CURRENT_SEASON = 2026
-HISTORICAL_SCORES = load_historical_scores()
-HISTORICAL_PLAYER_INDEX = load_historical_player_index()
+HISTORICAL_SCORES = load_historical_scores(D1_CURRENT_SEASON)
+HISTORICAL_PLAYER_INDEX = load_historical_player_index(D1_CURRENT_SEASON)
 
 d2_df         = D2["df"];  d2_conferences = D2["conferences"]
 d2_league_avg = D2["league_avg"];  d2_similar_to = D2["similar_to"]
@@ -365,24 +148,6 @@ def build_historical_current_pool():
         merged = merged.drop(columns=[historical_col])
     return merged
 
-ARCHETYPE_LABELS = {
-    "score_pg_combo": "PG / Combo Guard",
-    "score_wing_2_4": "2-4 Interchangeable Wing",
-    "score_stretch_big": "5 / Stretch 4 / Big Wing",
-}
-
-ARCHETYPE_COLOR = {
-    "PG / Combo Guard": "#4a9eed",
-    "2-4 Interchangeable Wing": "#7cc47a",
-    "5 / Stretch 4 / Big Wing": "#e8a44a",
-}
-
-ARCHETYPE_ORDER = list(ARCHETYPE_COLOR)
-ARCHETYPE_SHORT_LABEL = {
-    "PG / Combo Guard": "PG / Combo",
-    "2-4 Interchangeable Wing": "2-4 Wing",
-    "5 / Stretch 4 / Big Wing": "F/C Stretch",
-}
 ARCHETYPE_V2_LABELS = {
     "A0": "Perimeter Spacer",
     "A1": "Connecting Guard",
@@ -394,19 +159,6 @@ ARCHETYPE_V2_LABELS = {
     "A7": "Traditional Big",
 }
 ARCHETYPE_V2_ORDER = list(ARCHETYPE_V2_LABELS)
-QUALIFICATION_FILTERS = {
-    "none": "None",
-    "general": "General Player",
-    "pg": "PG / Combo Guard",
-    "wing": "2-4 Interchangeable Wing",
-    "big": "5 / Stretch 4 / Big Wing",
-}
-QUALIFICATION_FILTER_COLUMNS = {
-    "general": "qual_general",
-    "pg": "qual_pg_combo",
-    "wing": "qual_wing_2_4",
-    "big": "qual_stretch_big",
-}
 TRANSFER_TAG_FILTERS = {
     "transfer_available": "Available transfer",
 }
@@ -424,61 +176,6 @@ ELIGIBILITY_OPTIONS = {
     3: "3 years used",
     4: "4 years used",
     5: "5 years used",
-}
-QUALIFICATION_CONFIG = {
-    "thresholds": {
-        "general": {
-            "ast_pctile": 70,
-            "efg": 0.500,
-            "three_pct": 0.300,
-            "ast_tov_pctile": 50,
-            "guard_dreb_raw": 10,
-            "nonguard_dreb_raw": 15,
-            "exception_ast_pctile": 85,
-            "exception_dreb_pctile": 85,
-        },
-        "pg": {
-            "ast_pctile": 70,
-            "ast_tov_pctile": 70,
-            "three_pct": 0.330,
-            "three_rate": 0.300,
-            "exception_two_pct_pctile": 70,
-        },
-        "wing": {
-            "dreb_pctile": 70,
-            "three_pct": 0.330,
-            "three_rate": 0.300,
-            "ast_tov_pctile": 50,
-        },
-        "big": {
-            "height": 79,
-            "position": "F/C",
-            "dreb_pctile": 70,
-            "three_pct": 0.300,
-            "three_rate": 0.250,
-            "ast_tov_pctile": 50,
-        },
-    },
-    "weights": {
-        "pg": {
-            "AST_pct_pctile": 0.30,
-            "AST_TOV_pctile": 0.30,
-            "three_profile_pg_pctile": 0.20,
-            "2P_pct_pctile": 0.20,
-        },
-        "wing": {
-            "DRB_pct_pctile": 0.30,
-            "eFG_pctile": 0.25,
-            "three_profile_wing_pctile": 0.25,
-            "AST_TOV_pctile": 0.20,
-        },
-        "big": {
-            "DRB_pct_pctile": 0.40,
-            "three_profile_big_pctile": 0.20,
-            "eFG_pctile": 0.20,
-            "AST_TOV_pctile": 0.20,
-        },
-    },
 }
 ARCHETYPE_PCA_FEATURES = [
     "pts_per_40",
@@ -535,6 +232,36 @@ def add_archetype_v2_columns(df):
         "archetype_v2_stability_note",
     ]
 
+    def finalize_membership_frame(frame, unstable_default=False):
+        weight_frame = frame[ARCHETYPE_V2_ORDER].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        frame[ARCHETYPE_V2_ORDER] = weight_frame
+        frame["archetype_v2_primary_code"] = weight_frame.idxmax(axis=1)
+        frame["archetype_v2_primary_weight"] = weight_frame.max(axis=1)
+
+        weights = weight_frame.to_numpy()
+        second = np.argsort(-weights, axis=1, kind="stable")[:, 1]
+        frame["archetype_v2_secondary_code"] = np.asarray(ARCHETYPE_V2_ORDER)[second]
+        frame["archetype_v2_secondary_weight"] = weights[np.arange(len(weights)), second]
+        frame["archetype_v2_primary_label"] = frame["archetype_v2_primary_code"].map(ARCHETYPE_V2_LABELS)
+        frame["archetype_v2_secondary_label"] = frame["archetype_v2_secondary_code"].map(ARCHETYPE_V2_LABELS)
+        frame["archetype_v2_available"] = frame["archetype_v2_primary_code"].notna()
+        if "archetype_v2_unstable" not in frame.columns:
+            frame["archetype_v2_unstable"] = unstable_default
+        frame["archetype_v2_unstable"] = frame["archetype_v2_unstable"].fillna(unstable_default).astype(bool)
+        if "archetype_v2_stability_tier" not in frame.columns:
+            frame["archetype_v2_stability_tier"] = pd.Series(pd.NA, index=frame.index, dtype="object")
+        if "archetype_v2_stability_note" not in frame.columns:
+            frame["archetype_v2_stability_note"] = pd.Series(pd.NA, index=frame.index, dtype="object")
+        return frame
+
+    if D1.get("retrieved_at") is not None:
+        current = finalize_membership_frame(score_current_players(df))
+        for col in target_columns:
+            df[col] = current[col].reindex(df.index)
+        for col in ("archetype_v2_available", "archetype_v2_unstable"):
+            df[col] = df[col].eq(True)
+        return
+
     if memberships_path is None:
         for col in ARCHETYPE_V2_ORDER:
             df[col] = np.nan
@@ -557,33 +284,6 @@ def add_archetype_v2_columns(df):
     memberships["minutes"] = pd.to_numeric(memberships["minutes"], errors="coerce").fillna(0)
     memberships = memberships.sort_values("minutes", ascending=False)
     memberships = memberships.drop_duplicates(["name_key", "team_key"], keep="first").copy()
-
-    def finalize_membership_frame(frame, unstable_default=False):
-        weight_frame = frame[ARCHETYPE_V2_ORDER].apply(pd.to_numeric, errors="coerce").fillna(0.0)
-        frame[ARCHETYPE_V2_ORDER] = weight_frame
-        frame["archetype_v2_primary_code"] = weight_frame.idxmax(axis=1)
-        frame["archetype_v2_primary_weight"] = weight_frame.max(axis=1)
-
-        def secondary_code(row):
-            ordered = row.sort_values(ascending=False)
-            return ordered.index[1] if len(ordered.index) > 1 else ordered.index[0]
-
-        frame["archetype_v2_secondary_code"] = weight_frame.apply(secondary_code, axis=1)
-        frame["archetype_v2_secondary_weight"] = [
-            float(weight_frame.loc[idx, code])
-            for idx, code in zip(weight_frame.index, frame["archetype_v2_secondary_code"])
-        ]
-        frame["archetype_v2_primary_label"] = frame["archetype_v2_primary_code"].map(ARCHETYPE_V2_LABELS)
-        frame["archetype_v2_secondary_label"] = frame["archetype_v2_secondary_code"].map(ARCHETYPE_V2_LABELS)
-        frame["archetype_v2_available"] = frame["archetype_v2_primary_code"].notna()
-        if "archetype_v2_unstable" not in frame.columns:
-            frame["archetype_v2_unstable"] = unstable_default
-        frame["archetype_v2_unstable"] = frame["archetype_v2_unstable"].fillna(unstable_default).astype(bool)
-        if "archetype_v2_stability_tier" not in frame.columns:
-            frame["archetype_v2_stability_tier"] = pd.Series(pd.NA, index=frame.index, dtype="object")
-        if "archetype_v2_stability_note" not in frame.columns:
-            frame["archetype_v2_stability_note"] = pd.Series(pd.NA, index=frame.index, dtype="object")
-        return frame
 
     memberships = finalize_membership_frame(memberships, unstable_default=False)
 
@@ -873,193 +573,6 @@ def add_archetype_columns(dfs):
     all_df["pct_size"] = pct("_arch_division", "heightIn")
     all_df["three_profile"] = (all_df["3P_pct_pctile"] + all_df["3P_rate_pctile"]) / 2
 
-    t = QUALIFICATION_CONFIG["thresholds"]
-    is_guard = all_df["pos"].isin(["G", "G/F"])
-    has_true_dreb_pct = all_df["dreb_source"].eq("DRB_pct")
-    dreb_raw_standard = np.where(
-        has_true_dreb_pct,
-        np.where(
-            is_guard,
-            all_df["dreb_arch"] >= t["general"]["guard_dreb_raw"],
-            all_df["dreb_arch"] >= t["general"]["nonguard_dreb_raw"],
-        ),
-        all_df["DRB_pct_pctile"] >= t["general"]["ast_tov_pctile"],
-    )
-
-    all_df["qual_general_standard"] = (
-        (all_df["AST_pct_pctile"] >= t["general"]["ast_pctile"])
-        & (all_df["efg"] >= t["general"]["efg"])
-        & (all_df["tp"] >= t["general"]["three_pct"])
-        & (all_df["AST_TOV_pctile"] >= t["general"]["ast_tov_pctile"])
-        & dreb_raw_standard
-    )
-    all_df["qual_general_exception"] = (
-        (all_df["AST_pct_pctile"] >= t["general"]["exception_ast_pctile"])
-        & (all_df["DRB_pct_pctile"] >= t["general"]["exception_dreb_pctile"])
-        & (all_df["AST_TOV_pctile"] >= t["general"]["ast_tov_pctile"])
-    )
-    all_df["qual_general"] = all_df["qual_general_standard"] | all_df["qual_general_exception"]
-
-    all_df["qual_pg_standard_path"] = (
-        (all_df["AST_pct_pctile"] >= t["pg"]["ast_pctile"])
-        & (all_df["AST_TOV_pctile"] >= t["pg"]["ast_tov_pctile"])
-        & (all_df["tp"] >= t["pg"]["three_pct"])
-        & (all_df["three_share"] >= t["pg"]["three_rate"])
-    )
-    all_df["qual_pg_exception_path"] = (
-        (all_df["AST_pct_pctile"] >= t["pg"]["ast_pctile"])
-        & (all_df["AST_TOV_pctile"] >= t["pg"]["ast_tov_pctile"])
-        & (all_df["2P_pct_pctile"] >= t["pg"]["exception_two_pct_pctile"])
-    )
-    all_df["qual_pg_standard"] = all_df["qual_pg_standard_path"] & all_df["qual_general"]
-    all_df["qual_pg_exception"] = all_df["qual_pg_exception_path"] & all_df["qual_general"]
-    all_df["qual_pg_combo"] = all_df["qual_pg_standard"] | all_df["qual_pg_exception"]
-
-    all_df["qual_wing_standard_path"] = (
-        (all_df["DRB_pct_pctile"] >= t["wing"]["dreb_pctile"])
-        & (all_df["tp"] >= t["wing"]["three_pct"])
-        & (all_df["three_share"] >= t["wing"]["three_rate"])
-        & (all_df["AST_TOV_pctile"] >= t["wing"]["ast_tov_pctile"])
-    )
-    all_df["qual_wing_standard"] = all_df["qual_wing_standard_path"] & all_df["qual_general"]
-    all_df["qual_wing_2_4"] = all_df["qual_wing_standard"]
-
-    all_df["qual_big_standard_path"] = (
-        (all_df["pos"] == t["big"]["position"])
-        & (all_df["heightIn"] >= t["big"]["height"])
-        & (all_df["DRB_pct_pctile"] >= t["big"]["dreb_pctile"])
-        & (all_df["tp"] >= t["big"]["three_pct"])
-        & (all_df["three_share"] >= t["big"]["three_rate"])
-        & (all_df["AST_TOV_pctile"] >= t["big"]["ast_tov_pctile"])
-    )
-    all_df["qual_big_standard"] = all_df["qual_big_standard_path"] & all_df["qual_general"]
-    all_df["qual_stretch_big"] = all_df["qual_big_standard"]
-
-    def passed_params(row, checks, qualified_col, path_label):
-        passed = [label for label, ok in checks if bool(ok)]
-        prefix = f"Qualified: {path_label}. " if bool(row[qualified_col]) else "Passed parameters: "
-        if not passed:
-            return prefix + "None yet."
-        return prefix + ", ".join(passed) + "."
-
-    all_df["qual_general_reason"] = all_df.apply(
-        lambda r: passed_params(
-            r,
-            [
-                ("AST% percentile", r["AST_pct_pctile"] >= t["general"]["ast_pctile"]),
-                ("eFG%", r["efg"] >= t["general"]["efg"]),
-                ("3P%", r["tp"] >= t["general"]["three_pct"]),
-                ("AST/TO percentile", r["AST_TOV_pctile"] >= t["general"]["ast_tov_pctile"]),
-                ("DREB requirement", dreb_raw_standard[r.name]),
-                ("Exception AST% percentile", r["AST_pct_pctile"] >= t["general"]["exception_ast_pctile"]),
-                ("Exception DREB percentile", r["DRB_pct_pctile"] >= t["general"]["exception_dreb_pctile"]),
-            ],
-            "qual_general",
-            "standard baseline path" if r["qual_general_standard"] else "creation plus rebounding exception path",
-        ),
-        axis=1,
-    )
-    all_df["qual_pg_reason"] = all_df.apply(
-        lambda r: passed_params(
-            r,
-            [
-                ("General Player baseline", r["qual_general"]),
-                ("AST% percentile", r["AST_pct_pctile"] >= t["pg"]["ast_pctile"]),
-                ("AST/TO percentile", r["AST_TOV_pctile"] >= t["pg"]["ast_tov_pctile"]),
-                ("3P%", r["tp"] >= t["pg"]["three_pct"]),
-                ("3P rate", r["three_share"] >= t["pg"]["three_rate"]),
-                ("2P% percentile exception", r["2P_pct_pctile"] >= t["pg"]["exception_two_pct_pctile"]),
-            ],
-            "qual_pg_combo",
-            "standard guard path" if r["qual_pg_standard"] else "2P efficiency exception path",
-        ),
-        axis=1,
-    )
-    all_df["qual_wing_reason"] = all_df.apply(
-        lambda r: passed_params(
-            r,
-            [
-                ("General Player baseline", r["qual_general"]),
-                ("DREB percentile", r["DRB_pct_pctile"] >= t["wing"]["dreb_pctile"]),
-                ("3P%", r["tp"] >= t["wing"]["three_pct"]),
-                ("3P rate", r["three_share"] >= t["wing"]["three_rate"]),
-                ("AST/TO percentile", r["AST_TOV_pctile"] >= t["wing"]["ast_tov_pctile"]),
-            ],
-            "qual_wing_2_4",
-            "2-4 wing path",
-        ),
-        axis=1,
-    )
-    all_df["qual_big_reason"] = all_df.apply(
-        lambda r: passed_params(
-            r,
-            [
-                ("General Player baseline", r["qual_general"]),
-                ("F/C classification", r["pos"] == t["big"]["position"]),
-                ("height", r["heightIn"] >= t["big"]["height"]),
-                ("DREB percentile", r["DRB_pct_pctile"] >= t["big"]["dreb_pctile"]),
-                ("3P%", r["tp"] >= t["big"]["three_pct"]),
-                ("3P rate", r["three_share"] >= t["big"]["three_rate"]),
-                ("AST/TO percentile", r["AST_TOV_pctile"] >= t["big"]["ast_tov_pctile"]),
-            ],
-            "qual_stretch_big",
-            "F/C stretch path",
-        ),
-        axis=1,
-    )
-
-    # Display scores stay available for every player so the map still uses the highest fit.
-    all_df["score_pg_combo"] = (
-        0.30 * all_df["AST_pct_pctile"]
-        + 0.30 * all_df["AST_TOV_pctile"]
-        + 0.20 * all_df["three_profile"]
-        + 0.20 * all_df["2P_pct_pctile"]
-    ).clip(0, 100)
-    all_df["score_wing_2_4"] = (
-        0.30 * all_df["DRB_pct_pctile"]
-        + 0.25 * all_df["eFG_pctile"]
-        + 0.25 * all_df["three_profile"]
-        + 0.20 * all_df["AST_TOV_pctile"]
-    ).clip(0, 100)
-    all_df["score_stretch_big"] = (
-        0.40 * all_df["DRB_pct_pctile"]
-        + 0.20 * all_df["three_profile"]
-        + 0.20 * all_df["eFG_pctile"]
-        + 0.20 * all_df["AST_TOV_pctile"]
-    ).clip(0, 100)
-
-    for key, qual_col, score_col in [
-        ("pg", "qual_pg_combo", "score_pg_combo"),
-        ("wing", "qual_wing_2_4", "score_wing_2_4"),
-        ("big", "qual_stretch_big", "score_stretch_big"),
-    ]:
-        pool = all_df[qual_col]
-        all_df[f"{score_col}_qualified_pool"] = np.nan
-        if pool.any():
-            for feature in QUALIFICATION_CONFIG["weights"][key]:
-                raw_col = feature.replace(f"_{key}", "")
-                if raw_col in ("three_profile_pctile", "three_profile"):
-                    values = all_df.loc[pool, "three_profile"]
-                else:
-                    values = all_df.loc[pool, raw_col]
-                all_df.loc[pool, feature] = values.rank(pct=True, method="average") * 100
-            pool_score = sum(
-                weight * all_df.loc[pool, feature]
-                for feature, weight in QUALIFICATION_CONFIG["weights"][key].items()
-            )
-            all_df.loc[pool, f"{score_col}_qualified_pool"] = pool_score.clip(0, 100)
-
-    all_df["meets_pg_preferred"] = all_df["qual_pg_combo"]
-    all_df["meets_wing_preferred"] = all_df["qual_wing_2_4"]
-    all_df["meets_big_preferred"] = all_df["qual_stretch_big"]
-
-    score_cols = list(ARCHETYPE_LABELS)
-    primary_scores = all_df[score_cols].copy()
-    primary_scores.loc[all_df["heightIn"] < t["big"]["height"], "score_stretch_big"] = -np.inf
-    all_df["primary_score_col"] = primary_scores.idxmax(axis=1)
-    all_df["primary_archetype"] = all_df["primary_score_col"].map(ARCHETYPE_LABELS)
-    all_df["primary_score"] = primary_scores.max(axis=1)
-
     X_raw = all_df[ARCHETYPE_PCA_FEATURES].fillna(
         all_df[ARCHETYPE_PCA_FEATURES].median()
     ).to_numpy(dtype=float)
@@ -1088,17 +601,6 @@ def add_archetype_columns(dfs):
         "3P_pct_pctile", "3P_rate_pctile", "eFG_pctile", "three_profile",
         "pct_assist_creation", "pct_three_pct", "pct_three_rate",
         "pct_ast_tov", "pct_efg", "pct_dreb_pos_adj", "pct_size",
-        "qual_general", "qual_general_standard", "qual_general_exception",
-        "qual_pg_combo", "qual_pg_standard", "qual_pg_exception",
-        "qual_pg_standard_path", "qual_pg_exception_path",
-        "qual_wing_2_4", "qual_wing_standard", "qual_wing_standard_path",
-        "qual_stretch_big", "qual_big_standard", "qual_big_standard_path",
-        "qual_general_reason", "qual_pg_reason", "qual_wing_reason", "qual_big_reason",
-        "score_pg_combo_qualified_pool", "score_wing_2_4_qualified_pool",
-        "score_stretch_big_qualified_pool",
-        "meets_pg_preferred", "meets_wing_preferred", "meets_big_preferred",
-        "score_pg_combo", "score_wing_2_4", "score_stretch_big",
-        "primary_score_col", "primary_archetype", "primary_score",
         "arch_pca_PC1", "arch_pca_PC2", "arch_pca_PC3", "arch_pca_PC4",
     ]
     by_id = all_df.set_index("id")[arch_cols]
@@ -1113,352 +615,9 @@ add_archetype_columns([
     ("D-III", d3_df),
 ])
 
-# ─────────────────────────────────────────────────────────────────────────
-# TRITON ZONE / TRITON WAR
-# ─────────────────────────────────────────────────────────────────────────
-#
-# The coaching staff defined a "Triton Zone": seven statistical targets a
-# player should clear to fit how UCSD wants to play. Triton WAR turns those
-# same seven targets into one 0-100 fit score so the whole country can be
-# ranked by them rather than only split into pass/fail.
-#
-# Each metric is stored in this app on its own scale (3P% as 0-1, TOV% as
-# 0-100, ...), so every metric carries the multiplier that puts it back into
-# the units the staff speaks in -- whole percentage points. Targets and
-# weights below are the defaults; both are adjustable in the tracker tab
-# because the staff expects to keep tuning them (eFG% in particular was added
-# after the fact).
-
-TRITON_ZONE_METRICS = [
-    {
-        "key": "efg",
-        "col": "efg",
-        "label": "eFG%",
-        "long": "Effective FG%",
-        "scale": 100.0,
-        "target": 50.0,
-        "kind": "pct",
-        "higher_is_better": True,
-        "weight": 20.0,
-        "input_min": 35.0,
-        "input_max": 70.0,
-        "step": 0.5,
-    },
-    {
-        "key": "three_pct",
-        "col": "tp",
-        "label": "3PT%",
-        "long": "Three-point percentage",
-        "scale": 100.0,
-        "target": 36.0,
-        "kind": "pct",
-        "higher_is_better": True,
-        "weight": 18.0,
-        "input_min": 25.0,
-        "input_max": 50.0,
-        "step": 0.5,
-    },
-    {
-        "key": "three_rate",
-        "col": "three_share",
-        "label": "3PA/FGA",
-        "long": "Three-point rate",
-        "scale": 100.0,
-        "target": 45.0,
-        "kind": "pct",
-        "higher_is_better": True,
-        "weight": 15.0,
-        "input_min": 10.0,
-        "input_max": 90.0,
-        "step": 1.0,
-    },
-    {
-        "key": "tov_pct",
-        "col": "tov_pct",
-        "label": "TOV%",
-        "long": "Turnover rate (lower is better)",
-        "scale": 1.0,
-        "target": 15.0,
-        "kind": "pct",
-        "higher_is_better": False,
-        "weight": 15.0,
-        "input_min": 5.0,
-        "input_max": 30.0,
-        "step": 0.5,
-    },
-    {
-        "key": "two_pct",
-        "col": "two_pct",
-        "label": "2PT%",
-        "long": "Two-point percentage",
-        "scale": 100.0,
-        "target": 55.0,
-        "kind": "pct",
-        "higher_is_better": True,
-        "weight": 12.0,
-        "input_min": 35.0,
-        "input_max": 75.0,
-        "step": 0.5,
-    },
-    {
-        "key": "drb_pct",
-        "col": "drb_pct",
-        "label": "DRB%",
-        "long": "Defensive rebound rate",
-        "scale": 1.0,
-        "target": 15.0,
-        "kind": "pct",
-        "higher_is_better": True,
-        "weight": 12.0,
-        "input_min": 2.0,
-        "input_max": 35.0,
-        "step": 0.5,
-    },
-    {
-        "key": "orb_pct",
-        "col": "orb_pct",
-        "label": "ORB%",
-        "long": "Offensive rebound rate",
-        "scale": 1.0,
-        "target": 6.0,
-        "kind": "pct",
-        "higher_is_better": True,
-        "weight": 8.0,
-        "input_min": 0.0,
-        "input_max": 20.0,
-        "step": 0.5,
-    },
-]
-TRITON_METRIC_BY_KEY = {metric["key"]: metric for metric in TRITON_ZONE_METRICS}
-TRITON_METRIC_KEYS = [metric["key"] for metric in TRITON_ZONE_METRICS]
-TRITON_DEFAULT_TARGETS = {metric["key"]: metric["target"] for metric in TRITON_ZONE_METRICS}
-TRITON_DEFAULT_WEIGHTS = {metric["key"]: metric["weight"] for metric in TRITON_ZONE_METRICS}
-
-# Special archetypes the staff wants filtered on top of the zone. Each entry
-# is an extra set of gates -- a player still carries a Triton WAR score, the
-# archetype only narrows who is eligible to appear.
-TRITON_SPECIAL_ARCHETYPES = {
-    "stretch_big": {
-        "label": "Stretch Big",
-        "note": "Size that still shoots it: 6'9\" or taller, 34%+ from three on a 40%+ three-point rate.",
-        "criteria": [
-            {
-                "key": "stretch_height",
-                "col": "heightIn",
-                "label": "Height",
-                "scale": 1.0,
-                "target": 81.0,
-                "higher_is_better": True,
-                "kind": "height",
-                "input_min": 72.0,
-                "input_max": 88.0,
-                "step": 1.0,
-            },
-            {
-                "key": "stretch_three_pct",
-                "col": "tp",
-                "label": "3PT%",
-                "scale": 100.0,
-                "target": 34.0,
-                "higher_is_better": True,
-                "kind": "pct",
-                "input_min": 20.0,
-                "input_max": 50.0,
-                "step": 0.5,
-            },
-            {
-                "key": "stretch_three_rate",
-                "col": "three_share",
-                "label": "3PA/FGA",
-                "scale": 100.0,
-                "target": 40.0,
-                "higher_is_better": True,
-                "kind": "pct",
-                "input_min": 10.0,
-                "input_max": 90.0,
-                "step": 1.0,
-            },
-        ],
-    },
-    "shooter": {
-        "label": "3PT Specialist",
-        "note": "Volume shooter: 65%+ of shots from three at better than 35%.",
-        "criteria": [
-            {
-                "key": "shooter_three_rate",
-                "col": "three_share",
-                "label": "3PA/FGA",
-                "scale": 100.0,
-                "target": 65.0,
-                "higher_is_better": True,
-                "kind": "pct",
-                "input_min": 30.0,
-                "input_max": 95.0,
-                "step": 1.0,
-            },
-            {
-                "key": "shooter_three_pct",
-                "col": "tp",
-                "label": "3PT%",
-                "scale": 100.0,
-                "target": 35.0,
-                "higher_is_better": True,
-                "kind": "pct",
-                "input_min": 20.0,
-                "input_max": 50.0,
-                "step": 0.5,
-            },
-        ],
-    },
-}
-TRITON_SPECIAL_CRITERIA = [
-    criterion
-    for archetype in TRITON_SPECIAL_ARCHETYPES.values()
-    for criterion in archetype["criteria"]
-]
-TRITON_SPECIAL_DEFAULT_TARGETS = {
-    criterion["key"]: criterion["target"] for criterion in TRITON_SPECIAL_CRITERIA
-}
-
-# Sub-scores are anchored on the target rather than on a raw percentile, so a
-# player who clears every target always lands in the same place no matter how
-# the rest of the country shoots that year. The spread below only controls how
-# fast a sub-score moves away from the target: one spread past it earns the
-# full 100, one and a half short of it bottoms out at 0.
-TRITON_SUBSCORE_AT_TARGET = 70.0
-TRITON_SPREAD_ABOVE = 1.0
-TRITON_SPREAD_BELOW = 1.5
-TRITON_SCORE_POOL_MIN_MPG = 10.0
-
-
-def _triton_metric_series(df, metric):
-    """Metric values converted into the whole-percentage-point units the staff
-    states targets in (3P% 0-1 becomes 36.0, TOV% is already 15.0)."""
-    values = pd.to_numeric(df.get(metric["col"]), errors="coerce")
-    if values is None:
-        return pd.Series(np.nan, index=df.index, dtype="float64")
-    return values.astype("float64") * float(metric["scale"])
-
-
-def _triton_spread(values):
-    """Robust half-interquantile spread, with a std fallback for thin columns."""
-    clean = pd.to_numeric(values, errors="coerce").dropna()
-    if clean.empty:
-        return 1.0
-    spread = (clean.quantile(0.84) - clean.quantile(0.16)) / 2.0
-    if not np.isfinite(spread) or spread <= 0:
-        spread = float(clean.std(ddof=0))
-    if not np.isfinite(spread) or spread <= 0:
-        return 1.0
-    return float(spread)
-
-
-def build_triton_spreads(df):
-    """One spread per metric, measured once over the rotation-level D-I pool so
-    the scale of a score does not move when the user filters the table."""
-    mpg = pd.to_numeric(df.get("mpg"), errors="coerce")
-    pool = df[mpg.fillna(0) >= TRITON_SCORE_POOL_MIN_MPG] if mpg is not None else df
-    if pool.empty:
-        pool = df
-    return {
-        metric["key"]: _triton_spread(_triton_metric_series(pool, metric))
-        for metric in TRITON_ZONE_METRICS
-    }
-
-
-def triton_subscore(values, target, spread, higher_is_better):
-    """0-100 fit on one metric. Hitting the target is worth 70; a full spread
-    beyond it reaches 100, and one and a half spreads short of it reaches 0.
-    The curve is continuous at the target, so nudging a threshold nudges the
-    score instead of flipping it."""
-    numeric = pd.to_numeric(values, errors="coerce").astype("float64")
-    spread = float(spread) if np.isfinite(spread) and spread > 0 else 1.0
-    z = (numeric - float(target)) / spread
-    if not higher_is_better:
-        z = -z
-    above = TRITON_SUBSCORE_AT_TARGET + (100.0 - TRITON_SUBSCORE_AT_TARGET) * np.clip(
-        z / TRITON_SPREAD_ABOVE, 0.0, 1.0
-    )
-    below = TRITON_SUBSCORE_AT_TARGET * np.clip(1.0 + z / TRITON_SPREAD_BELOW, 0.0, 1.0)
-    scored = np.where(z >= 0, above, below)
-    return pd.Series(np.where(np.isnan(z), np.nan, scored), index=numeric.index, dtype="float64")
-
-
-def compute_triton_frame(df, targets=None, weights=None, spreads=None):
-    """Per-metric values, pass flags and sub-scores plus the weighted Triton WAR
-    for every row of df. Returned as its own frame so callers can either attach
-    the columns or use them for a one-off ranking."""
-    targets = {**TRITON_DEFAULT_TARGETS, **(targets or {})}
-    weights = {**TRITON_DEFAULT_WEIGHTS, **(weights or {})}
-    spreads = spreads or TRITON_METRIC_SPREADS
-
-    out = pd.DataFrame(index=df.index)
-    weighted_total = pd.Series(0.0, index=df.index, dtype="float64")
-    weight_total = 0.0
-    passes = pd.Series(0, index=df.index, dtype="int64")
-    zone = pd.Series(True, index=df.index)
-
-    for metric in TRITON_ZONE_METRICS:
-        key = metric["key"]
-        values = _triton_metric_series(df, metric)
-        target = float(targets.get(key, metric["target"]))
-        sub = triton_subscore(values, target, spreads.get(key, 1.0), metric["higher_is_better"])
-        if metric["higher_is_better"]:
-            ok = values >= target
-        else:
-            ok = values <= target
-        ok = ok.fillna(False)
-        weight = max(0.0, float(weights.get(key, metric["weight"])))
-        out[f"triton_val_{key}"] = values
-        out[f"triton_sub_{key}"] = sub
-        out[f"triton_ok_{key}"] = ok
-        weighted_total = weighted_total.add(sub.fillna(0.0) * weight, fill_value=0.0)
-        weight_total += weight
-        passes = passes + ok.astype("int64")
-        zone = zone & ok
-
-    out["triton_checks_passed"] = passes
-    out["triton_checks_total"] = len(TRITON_ZONE_METRICS)
-    out["triton_zone"] = zone
-    if weight_total > 0:
-        out["triton_war"] = (weighted_total / weight_total).clip(0, 100)
-    else:
-        out["triton_war"] = pd.Series(np.nan, index=df.index, dtype="float64")
-    return out
-
-
-def compute_triton_special(df, special_targets=None):
-    """Pass flags for the Stretch Big / 3PT Specialist gates."""
-    special_targets = {**TRITON_SPECIAL_DEFAULT_TARGETS, **(special_targets or {})}
-    out = pd.DataFrame(index=df.index)
-    for arch_key, archetype in TRITON_SPECIAL_ARCHETYPES.items():
-        meets = pd.Series(True, index=df.index)
-        for criterion in archetype["criteria"]:
-            values = _triton_metric_series(df, criterion)
-            target = float(special_targets.get(criterion["key"], criterion["target"]))
-            ok = (values >= target) if criterion["higher_is_better"] else (values <= target)
-            ok = ok.fillna(False)
-            out[f"triton_ok_{criterion['key']}"] = ok
-            meets = meets & ok
-        out[f"triton_is_{arch_key}"] = meets
-    return out
-
-
 TRITON_METRIC_SPREADS = build_triton_spreads(d1_df)
+add_triton_columns(d1_df, spreads=TRITON_METRIC_SPREADS)
 
-
-def add_triton_columns(df):
-    """Attach the default-threshold Triton WAR columns so a player profile can
-    show the score without the tracker tab being open."""
-    frame = compute_triton_frame(df)
-    for col in frame.columns:
-        df[col] = frame[col]
-    special = compute_triton_special(df)
-    for col in special.columns:
-        df[col] = special[col]
-
-
-add_triton_columns(d1_df)
 
 
 def triton_format_value(metric, value):
@@ -1483,8 +642,6 @@ def triton_format_target(metric, target):
     return f"{num:g}"
 
 
-def archetype_label(value):
-    return ARCHETYPE_SHORT_LABEL.get(value, value)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -1587,17 +744,6 @@ def make_explainer_page():
                ui.HTML(simple_markdown_to_html(content))))
 
 
-def historical_slider_range(column: str, step: float):
-    if HISTORICAL_PLAYER_INDEX.empty or column not in HISTORICAL_PLAYER_INDEX.columns:
-        return (0, 0)
-    vals = pd.to_numeric(HISTORICAL_PLAYER_INDEX[column], errors="coerce").dropna()
-    if vals.empty:
-        return (0, 0)
-    lo = math.floor(vals.min() / step) * step
-    hi = math.ceil(vals.max() / step) * step
-    return (float(lo), float(hi))
-
-
 def historical_row_by_season_player_id(season_player_id):
     if not season_player_id or HISTORICAL_PLAYER_INDEX.empty:
         return None
@@ -1649,15 +795,6 @@ def similarity_beta_comp_metric(comp, key):
     return f"{num:.1f}"
 
 
-def similarity_beta_movement(board_index: int, rank_index: int):
-    board = SIMILARITY_BETA_MOVEMENT[board_index % len(SIMILARITY_BETA_MOVEMENT)]
-    delta = board[rank_index % len(board)]
-    if delta > 0:
-        return ("up", f"↑ {delta}")
-    if delta < 0:
-        return ("down", f"↓ {abs(delta)}")
-    return ("flat", "—")
-
 
 def similarity_beta_compare_payload(row, comp, *, return_to: str = ""):
     if row is None or not comp.get("player_id"):
@@ -1674,7 +811,6 @@ def similarity_beta_compare_payload(row, comp, *, return_to: str = ""):
 def similarity_beta_rows(row, comps, board_index: int, *, compact: bool = True, return_to: str = ""):
     rows = []
     for i, comp in enumerate(comps):
-        movement_class, movement_label = similarity_beta_movement(board_index, i)
         payload = similarity_beta_compare_payload(row, comp, return_to=return_to)
         rows.append(
             ui.div(
@@ -1684,7 +820,6 @@ def similarity_beta_rows(row, comps, board_index: int, *, compact: bool = True, 
                     "title": f"Compare {row.get('player_name', 'ideal player') if row is not None else 'ideal player'} to {comp['name']}",
                 },
                 ui.div(str(comp["rank"]), class_="similarity-beta-rank"),
-                ui.div(movement_label, class_=f"similarity-beta-move {movement_class}"),
                 ui.div(
                     ui.div(comp["name"], class_="similarity-beta-player"),
                     ui.div(
@@ -1728,7 +863,6 @@ def similarity_beta_table_head():
     return ui.div(
         {"class": "similarity-beta-table-head"},
         ui.div("#"),
-        ui.div("Δ"),
         ui.div("Current player"),
         ui.div("PPG"),
         ui.div("APG"),
@@ -1876,7 +1010,7 @@ def make_triton_tracker_content(saved_ids):
         )
         if saved_ideals
         else ui.div(
-            "No historical ideals saved yet. Add one from Historical Players (Beta).",
+            "No players tracked yet. Add one from Historical Players.",
             class_="similarity-beta-tracked-empty",
         )
     )
@@ -1885,17 +1019,16 @@ def make_triton_tracker_content(saved_ids):
         ui.div(
             {"class": "similarity-beta-topbar"},
             ui.div(
-                ui.div("Triton Tracker", class_="similarity-beta-title"),
+                ui.div("Player Tracker", class_="similarity-beta-title"),
                 ui.div(
-                    "Save historical ideal players, then rank the current D-I pool by the tier-weighted similarity model.",
+                    "Choose a historical player to find similar players in Division I this season. Your selections stay in this tab.",
                     class_="similarity-beta-subtitle",
                 ),
             ),
-            ui.div("Movement = change since last refresh", class_="similarity-beta-refresh-note"),
         ),
         ui.div(
             {"class": "similarity-beta-section-head"},
-            ui.div("Pinned UCSD ideals"),
+            ui.div("Featured Players"),
             ui.div("Always shown", class_="similarity-beta-section-count"),
         ),
         ui.div(
@@ -1907,478 +1040,10 @@ def make_triton_tracker_content(saved_ids):
         ),
         ui.div(
             {"class": "similarity-beta-section-head"},
-            ui.div("Tracked historical ideals"),
+            ui.div("My Tracked Players"),
             ui.div(f"{len(saved_ideals)} saved", class_="similarity-beta-section-count"),
         ),
         saved_body,
-    )
-
-
-TRITON_ARCHETYPE_FILTERS = {
-    "all": "All players",
-    "zone": "Triton Zone only",
-    "stretch_big": TRITON_SPECIAL_ARCHETYPES["stretch_big"]["label"],
-    "shooter": TRITON_SPECIAL_ARCHETYPES["shooter"]["label"],
-}
-# The board renders one table row per player and the public site runs this in
-# Pyodide, so the length is capped -- filters, not an unbounded board, are how
-# you find one specific player.
-TRITON_TABLE_LIMITS = {
-    "25": "Top 25",
-    "50": "Top 50",
-    "100": "Top 100",
-    "250": "Top 250",
-    "500": "Top 500",
-}
-TRITON_DEFAULT_MIN_MPG = 10.0
-TRITON_DEFAULT_MIN_GP = 5
-
-
-def triton_threshold_field(metric):
-    return ui.div(
-        {"class": "triton-threshold-field"},
-        ui.div(
-            ui.span(metric["label"], class_="triton-threshold-name"),
-            ui.span(metric["long"], class_="triton-threshold-hint"),
-            class_="triton-threshold-head",
-        ),
-        ui.input_numeric(
-            f"triton_target_{metric['key']}",
-            None,
-            value=float(metric["target"]),
-            min=float(metric["input_min"]),
-            max=float(metric["input_max"]),
-            step=float(metric["step"]),
-        ),
-    )
-
-
-def triton_weight_field(metric):
-    return ui.div(
-        {"class": "triton-weight-field"},
-        ui.div(
-            ui.span(metric["label"], class_="triton-threshold-name"),
-            ui.output_text(f"triton_weight_share_{metric['key']}", inline=True),
-            class_="triton-threshold-head",
-        ),
-        ui.input_slider(
-            f"triton_weight_{metric['key']}",
-            None,
-            min=0,
-            max=40,
-            value=float(metric["weight"]),
-            step=1,
-        ),
-    )
-
-
-def triton_special_field(criterion):
-    return ui.div(
-        {"class": "triton-threshold-field"},
-        ui.div(
-            ui.span(criterion["label"], class_="triton-threshold-name"),
-            ui.span(
-                "inches" if criterion.get("kind") == "height" else "percent",
-                class_="triton-threshold-hint",
-            ),
-            class_="triton-threshold-head",
-        ),
-        ui.input_numeric(
-            f"triton_target_{criterion['key']}",
-            None,
-            value=float(criterion["target"]),
-            min=float(criterion["input_min"]),
-            max=float(criterion["input_max"]),
-            step=float(criterion["step"]),
-        ),
-    )
-
-
-def make_triton_tab():
-    conf_choices = {conf: conf for conf in sorted(d1_df["confName"].dropna().unique())}
-    team_choices = {team: team for team in sorted(d1_df["team"].dropna().unique())}
-    return ui.div(
-        {"id": "triton-tab", "class": "tab-panel"},
-        ui.div(
-            {"class": "triton-shell"},
-            ui.div(
-                {"class": "triton-header-card"},
-                ui.div("Triton Zone", class_="triton-title"),
-                ui.div(
-                    "Every D-I player scored against the staff's Triton Zone targets and ranked "
-                    "by the weighted fit. Hitting a target is worth 70 on that metric, clearing it "
-                    "comfortably earns up to 100, so the board separates players who merely qualify "
-                    "from players who live in the zone.",
-                    class_="triton-lede",
-                ),
-                ui.div(
-                    {"class": "triton-filter-row"},
-                    ui.div(
-                        {"class": "triton-filter-field"},
-                        ui.div("Search player", class_="triton-filter-title"),
-                        ui.input_text("triton_q", None, placeholder="Search a player..."),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field"},
-                        ui.div("Conference", class_="triton-filter-title"),
-                        ui.input_selectize(
-                            "triton_conf",
-                            None,
-                            choices=conf_choices,
-                            selected=[],
-                            multiple=True,
-                            options={"placeholder": "  Any conference",
-                                     "plugins": ["remove_button"]},
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field"},
-                        ui.div("Team", class_="triton-filter-title"),
-                        ui.input_selectize(
-                            "triton_team",
-                            None,
-                            choices=team_choices,
-                            selected=[],
-                            multiple=True,
-                            options={"placeholder": "  Any team",
-                                     "plugins": ["remove_button"]},
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field"},
-                        ui.div("Pos", class_="triton-filter-title"),
-                        ui.input_selectize(
-                            "triton_pos",
-                            None,
-                            choices={pos: pos for pos in POSITIONS},
-                            selected=[],
-                            multiple=True,
-                            options={"placeholder": "  Any position",
-                                     "plugins": ["remove_button"]},
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field"},
-                        ui.div("Class", class_="triton-filter-title"),
-                        ui.input_selectize(
-                            "triton_cls",
-                            None,
-                            choices={cls: cls for cls in CLASSES},
-                            selected=[],
-                            multiple=True,
-                            options={"placeholder": "  Any class",
-                                     "plugins": ["remove_button"]},
-                        ),
-                    ),
-                ),
-                ui.div(
-                    {"class": "triton-filter-row triton-filter-row--second"},
-                    ui.div(
-                        {"class": "triton-filter-field triton-filter-field--wide"},
-                        ui.div("Archetype filter", class_="triton-filter-title"),
-                        ui.input_radio_buttons(
-                            "triton_archetype",
-                            None,
-                            choices=TRITON_ARCHETYPE_FILTERS,
-                            selected="all",
-                            inline=True,
-                        ),
-                        ui.input_checkbox(
-                            "triton_require_zone",
-                            "Archetype must also clear the full Triton Zone",
-                            value=False,
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field triton-filter-field--slider"},
-                        ui.div("Minutes per game minimum", class_="triton-filter-title"),
-                        ui.input_slider(
-                            "triton_min_mpg", None,
-                            min=0, max=35, value=TRITON_DEFAULT_MIN_MPG, step=0.5,
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field triton-filter-field--slider"},
-                        ui.div("Games played minimum", class_="triton-filter-title"),
-                        ui.input_slider(
-                            "triton_min_gp", None,
-                            min=0, max=35, value=TRITON_DEFAULT_MIN_GP, step=1,
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field triton-filter-field--slider"},
-                        ui.div("Zone checks cleared minimum", class_="triton-filter-title"),
-                        ui.input_slider(
-                            "triton_min_checks", None,
-                            min=0, max=len(TRITON_ZONE_METRICS), value=0, step=1,
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "triton-filter-field"},
-                        ui.div("Board length", class_="triton-filter-title"),
-                        ui.input_select(
-                            "triton_limit", None,
-                            choices=TRITON_TABLE_LIMITS, selected="100",
-                        ),
-                    ),
-                ),
-                ui.tags.details(
-                    {"class": "triton-more"},
-                    ui.tags.summary("Triton Zone thresholds"),
-                    ui.div(
-                        "The staff's targets. Every one is adjustable — a player clears a metric at "
-                        "the target and scores higher the further past it they get.",
-                        class_="triton-more-note",
-                    ),
-                    ui.div(
-                        {"class": "triton-threshold-grid"},
-                        *[triton_threshold_field(metric) for metric in TRITON_ZONE_METRICS],
-                    ),
-                    ui.div("Archetype criteria", class_="triton-more-subhead"),
-                    *[
-                        ui.div(
-                            ui.div(
-                                ui.span(archetype["label"], class_="triton-more-arch"),
-                                ui.span(archetype["note"], class_="triton-threshold-hint"),
-                                class_="triton-more-archhead",
-                            ),
-                            ui.div(
-                                {"class": "triton-threshold-grid"},
-                                *[triton_special_field(c) for c in archetype["criteria"]],
-                            ),
-                        )
-                        for archetype in TRITON_SPECIAL_ARCHETYPES.values()
-                    ],
-                    ui.input_action_button(
-                        "triton_reset_thresholds", "Reset thresholds", class_="triton-reset-btn"
-                    ),
-                ),
-                ui.tags.details(
-                    {"class": "triton-more"},
-                    ui.tags.summary("Triton Zone weights"),
-                    ui.div(
-                        "How much each metric counts toward the score. Weights are normalised, so "
-                        "only their sizes relative to each other matter — the percentage beside each "
-                        "label is its real share of the score.",
-                        class_="triton-more-note",
-                    ),
-                    ui.div(
-                        {"class": "triton-threshold-grid triton-threshold-grid--weights"},
-                        *[triton_weight_field(metric) for metric in TRITON_ZONE_METRICS],
-                    ),
-                    ui.input_action_button(
-                        "triton_reset_weights", "Reset weights", class_="triton-reset-btn"
-                    ),
-                ),
-            ),
-            ui.div(
-                {"class": "triton-results-head"},
-                ui.output_text("triton_results_count"),
-                ui.div(
-                    "Click a row to open the player profile. Green cells clear the target.",
-                    class_="triton-results-note",
-                ),
-            ),
-            ui.output_ui("triton_table_ui"),
-        ),
-    )
-
-
-
-def make_historical_beta_tab():
-    height_min, height_max = historical_slider_range("height_inches", 1)
-    mpg_min, mpg_max = historical_slider_range("mins_per_game", 0.5)
-    ppg_min, ppg_max = historical_slider_range("pts_per_game", 0.1)
-    apg_min, apg_max = historical_slider_range("ast_per_game", 0.1)
-    rpg_min, rpg_max = historical_slider_range("treb_per_game", 0.1)
-    bpm_min, bpm_max = historical_slider_range("bpm", 0.1)
-    return ui.div(
-        {"id": "hist-tab", "class": "tab-panel"},
-        ui.div(
-            {"class": "historical-shell"},
-            ui.div(
-                {"class": "historical-header-card"},
-                ui.div("Historical Players", class_="historical-title"),
-                ui.div("Search player", class_="historical-search-label"),
-                ui.input_text("hist_q", None, placeholder="Search a past player..."),
-                ui.div(
-                    {"class": "historical-filter-row"},
-                    ui.div(
-                        {"class": "historical-filter-field"},
-                        ui.div("Season", class_="historical-filter-title"),
-                        ui.input_selectize(
-                            "hist_season",
-                            None,
-                            choices={str(year): str(year) for year in HISTORICAL_FILTER_YEARS},
-                            selected=[],
-                            multiple=True,
-                            options={
-                                "placeholder": "\u00a0\u00a0Any season",
-                                "plugins": ["remove_button"],
-                            },
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "historical-filter-field"},
-                        ui.div("Conference", class_="historical-filter-title"),
-                        ui.input_selectize(
-                            "hist_conf",
-                            None,
-                            choices={conf: conf for conf in HISTORICAL_FILTER_CONFS},
-                            selected=[],
-                            multiple=True,
-                            options={
-                                "placeholder": "\u00a0\u00a0Any conference",
-                                "plugins": ["remove_button"],
-                            },
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "historical-filter-field"},
-                        ui.div("Team", class_="historical-filter-title"),
-                        ui.input_selectize(
-                            "hist_team",
-                            None,
-                            choices={team: team for team in HISTORICAL_FILTER_TEAMS},
-                            selected=[],
-                            multiple=True,
-                            options={
-                                "placeholder": "\u00a0\u00a0Any team",
-                                "plugins": ["remove_button"],
-                            },
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "historical-filter-field"},
-                        ui.div("Pos", class_="historical-filter-title"),
-                        ui.input_selectize(
-                            "hist_pos",
-                            None,
-                            choices={pos: pos for pos in POSITIONS},
-                            selected=[],
-                            multiple=True,
-                            options={
-                                "placeholder": "\u00a0\u00a0Any position",
-                                "plugins": ["remove_button"],
-                            },
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "historical-filter-field"},
-                        ui.div("Archetype", class_="historical-filter-title"),
-                        ui.input_selectize(
-                            "hist_archetype",
-                            None,
-                            choices={arch: arch for arch in HISTORICAL_BETA_ARCHETYPES},
-                            selected=[],
-                            multiple=True,
-                            options={
-                                "placeholder": "\u00a0\u00a0Any archetype",
-                                "plugins": ["remove_button"],
-                            },
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "historical-filter-field historical-filter-field--slider"},
-                        ui.div("Height range", class_="historical-filter-title"),
-                        ui.input_slider(
-                            "hist_height",
-                            None,
-                            min=int(height_min),
-                            max=int(height_max),
-                            value=[int(height_min), int(height_max)],
-                            step=1,
-                        ),
-                    ),
-                    ui.div(
-                        {"class": "historical-filter-field historical-filter-field--slider"},
-                        ui.div("Minutes minimum", class_="historical-filter-title"),
-                        ui.input_slider(
-                            "hist_mpg_min",
-                            None,
-                            min=float(mpg_min),
-                            max=float(mpg_max),
-                            value=max(5.0, float(mpg_min)),
-                            step=0.5,
-                        ),
-                    ),
-                ),
-                ui.tags.details(
-                    {"class": "historical-more-filters"},
-                    ui.tags.summary("Additional filters"),
-                    ui.div(
-                        {"class": "historical-filter-row historical-filter-row--additional"},
-                        ui.div(
-                            {"class": "historical-filter-field historical-filter-field--slider"},
-                            ui.div("MPG minimum", class_="historical-filter-title"),
-                            ui.input_slider(
-                                "hist_mpg_extra_min",
-                                None,
-                                min=float(mpg_min),
-                                max=float(mpg_max),
-                                value=float(mpg_min),
-                                step=0.5,
-                            ),
-                        ),
-                        ui.div(
-                            {"class": "historical-filter-field historical-filter-field--slider"},
-                            ui.div("APG minimum", class_="historical-filter-title"),
-                            ui.input_slider(
-                                "hist_apg_min",
-                                None,
-                                min=float(apg_min),
-                                max=float(apg_max),
-                                value=float(apg_min),
-                                step=0.1,
-                            ),
-                        ),
-                        ui.div(
-                            {"class": "historical-filter-field historical-filter-field--slider"},
-                            ui.div("PPG minimum", class_="historical-filter-title"),
-                            ui.input_slider(
-                                "hist_ppg_min",
-                                None,
-                                min=float(ppg_min),
-                                max=float(ppg_max),
-                                value=float(ppg_min),
-                                step=0.1,
-                            ),
-                        ),
-                        ui.div(
-                            {"class": "historical-filter-field historical-filter-field--slider"},
-                            ui.div("RPG minimum", class_="historical-filter-title"),
-                            ui.input_slider(
-                                "hist_rpg_min",
-                                None,
-                                min=float(rpg_min),
-                                max=float(rpg_max),
-                                value=float(rpg_min),
-                                step=0.1,
-                            ),
-                        ),
-                        ui.div(
-                            {"class": "historical-filter-field historical-filter-field--slider"},
-                            ui.div("BPM minimum", class_="historical-filter-title"),
-                            ui.input_slider(
-                                "hist_bpm_min",
-                                None,
-                                min=float(bpm_min),
-                                max=float(bpm_max),
-                                value=float(bpm_min),
-                                step=0.1,
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-            ui.div(
-                {"class": "historical-results-head"},
-                ui.output_text("hist_results_count"),
-                ui.div("Click a row to open a profile and load current-player comps.", class_="historical-results-note"),
-            ),
-            ui.output_ui("historical_table_ui"),
-            ui.output_ui("historical_current_comps_ui"),
-        ),
     )
 
 
@@ -2391,8 +1056,9 @@ SIMILARITY_VIEW_LABELS = {
     "historical": "Historical comps",
 }
 SIMILARITY_HISTORICAL_POOL_LABELS = {
-    "all": "All",
-    "big_west_next_year": "Played in Big West next year",
+    "all": "All conferences",
+    **{c["conf"]: {"P12": "Pac-12", "UAC": "United Athletic"}.get(c["conf"], c["confName"]) for c in sorted(d1_conferences, key=lambda c: c["confName"])},
+    **{code: {"ind": "Independent", "MAAC": "MAAC (historical)", "WAC": "WAC (historical)"}.get(code, code) for code in sorted(set(HISTORICAL_PLAYER_INDEX["conf"].dropna()) - set(d1_df["conf"])) if code},
 }
 LEGACY_SIMILARITY_SCORE_CATEGORIES = [
     ("workload", "Workload"),
@@ -2563,8 +1229,6 @@ def _format_compare_value(stat_key: str, value: object) -> str:
         if stat_key in SIMILARITY_COMPARE_MIXED_SCALE_PERCENT_KEYS and abs(num) <= 1:
             num *= 100
         return f"{num:.1f}%"
-    if stat_key == "pc":
-        return f"{num:.2f}"
     if stat_key in {"AST_TOV", "FTR", "3P_per_100_team_pos", "personal_fouls_per_40", "stops_per_40"}:
         return f"{num:.2f}"
     return f"{num:.1f}"
@@ -2621,7 +1285,7 @@ def _similarity_model_series(stat_key: str, values) -> pd.Series:
     return numeric
 
 
-def _build_current_similarity_norms(pool: pd.DataFrame) -> dict:
+def _build_similarity_norms(pool: pd.DataFrame) -> dict:
     stat_keys = {
         stat_key
         for stat_weights in SIMILARITY_TIER_STAT_WEIGHTS.values()
@@ -2643,7 +1307,7 @@ def _build_current_similarity_norms(pool: pd.DataFrame) -> dict:
     return norms
 
 
-def _apply_tier_similarity_distance(row, pool):
+def _apply_tier_similarity_distance(row, pool, norms):
     working = pool.copy()
     working["historical_distance"] = np.nan
     working["historical_shared_stats"] = 0
@@ -2661,7 +1325,7 @@ def _apply_tier_similarity_distance(row, pool):
             source_value = _similarity_model_value(stat_key, row.get(stat_key))
             if not np.isfinite(source_value):
                 continue
-            norm = HISTORICAL_CURRENT_SIMILARITY_NORMS.get(stat_key, {})
+            norm = norms.get(stat_key, {})
             mean = norm.get("mean", np.nan)
             std = norm.get("std", np.nan)
             pool_z_col = norm.get("z")
@@ -2695,10 +1359,9 @@ def _apply_tier_similarity_distance(row, pool):
         overlap_weight = weighted_overlap.sum(axis=1)
         diffs = pool_z - source_z
         weighted_sq = np.where(overlap, np.square(diffs) * tier_weights, 0.0).sum(axis=1)
-        tier_distance = np.where(
-            overlap_weight > 0,
-            np.sqrt(weighted_sq / overlap_weight),
-            np.nan,
+        tier_distance = np.sqrt(
+            np.divide(weighted_sq, overlap_weight, out=np.full_like(weighted_sq, np.nan),
+                      where=overlap_weight > 0)
         )
         distance_col = f"{tier_key}_tier_distance"
         working[distance_col] = tier_distance
@@ -2730,10 +1393,6 @@ def _current_compare_profile_from_row(row):
         "player_id": row["id"],
         "subtitle": f"{row['team']} \u00b7 {row['cls']}",
         "height_inches": _as_float(row.get("heightIn")),
-        "PC1": _as_float(row.get("PC1")),
-        "PC2": _as_float(row.get("PC2")),
-        "PC3": _as_float(row.get("PC3")),
-        "PC4": _as_float(row.get("PC4")),
     }
     for compare_key, row_key in CURRENT_TO_COMPARE_KEY.items():
         profile[compare_key] = _as_float(row.get(row_key))
@@ -2741,30 +1400,7 @@ def _current_compare_profile_from_row(row):
 
 
 HISTORICAL_CURRENT_POOL = build_historical_current_pool()
-HISTORICAL_CURRENT_SIMILARITY_NORMS = _build_current_similarity_norms(HISTORICAL_CURRENT_POOL)
-HISTORICAL_FILTER_YEARS = (
-    sorted(
-        [
-            int(year)
-            for year in pd.to_numeric(HISTORICAL_PLAYER_INDEX.get("year"), errors="coerce").dropna().unique()
-        ],
-        reverse=True,
-    )
-    if not HISTORICAL_PLAYER_INDEX.empty
-    else []
-)
-HISTORICAL_FILTER_CONFS = (
-    sorted([conf for conf in HISTORICAL_PLAYER_INDEX.get("conf", pd.Series(dtype="object")).dropna().unique() if str(conf).strip()])
-    if not HISTORICAL_PLAYER_INDEX.empty
-    else []
-)
-HISTORICAL_FILTER_TEAMS = (
-    sorted([team for team in HISTORICAL_PLAYER_INDEX.get("team", pd.Series(dtype="object")).dropna().unique() if str(team).strip()])
-    if not HISTORICAL_PLAYER_INDEX.empty
-    else []
-)
-
-
+HISTORICAL_CURRENT_SIMILARITY_NORMS = _build_similarity_norms(HISTORICAL_CURRENT_POOL)
 def _profile_from_neighbor_payload(payload, prefix: str, player_id: str = "", subtitle: str = "", year: int | None = None):
     profile = {
         "player_name": str(payload.get(f"{prefix}_name", "")).strip(),
@@ -2833,10 +1469,7 @@ def historical_current_comp_cards(
     comps = historical_current_comps_for_player(row, exclude_low_sample=exclude_low_sample)
     cards = []
     for comp in comps:
-        badge_color = ARCHETYPE_COLOR.get(
-            comp["profile"].get("primary_archetype", ""),
-            POS_COLOR.get(comp.get("pos", ""), "#888"),
-        )
+        badge_color = POS_COLOR.get(comp.get("pos", ""), "#888")
         if open_mode == "compare":
             payload = json.dumps(
                 {
@@ -2869,6 +1502,8 @@ def historical_current_comp_cards(
 
 def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, triton_tracker_ids=None):
     source_profile = historical_compare_profile_from_row(row)
+    year = source_profile["year"]
+    season = f"{int(year) - 1}–{int(year) % 100:02}" if np.isfinite(year) else "Unknown season"
     initial_current_comp_cards = historical_current_comp_cards(
         row,
         exclude_low_sample=exclude_low_sample,
@@ -2877,16 +1512,15 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
     triton_tracker_ids = set(triton_tracker_ids or [])
     row_id = str(row.get("season_player_id", "") or "").strip()
     is_tracked = row_id in triton_tracker_ids
-    tracker_label = "Remove from Triton Tracker" if is_tracked else "Add to Triton Tracker"
+    tracker_label = "Remove from Player Tracker" if is_tracked else "Add to Player Tracker"
     tracker_class = "triton-tracker-toggle is-tracked" if is_tracked else "triton-tracker-toggle"
     tracker_onclick = (
         f"window.ucsdToggleTritonTracker && window.ucsdToggleTritonTracker({json.dumps(row_id)}, this);"
     )
-    pc = ARCHETYPE_COLOR.get(str(row.get("archetype", "") or ""), POS_COLOR.get(str(row.get("pos", "") or ""), "#888"))
+    pc = POS_COLOR.get(row.get("pos"), "#888")
     meta_badges = []
     for value in (
         str(row.get("pos", "") or "").strip(),
-        str(row.get("archetype", "") or "").strip(),
         str(row.get("class", "") or "").strip(),
         str(row.get("role", "") or "").strip(),
     ):
@@ -2894,11 +1528,10 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
             meta_badges.append(ui.span(value, class_="pos-badge", style="color:var(--ink-2);border-color:var(--rule)"))
 
     summary_items = [
-        ("Season", str(int(row["year"])) if pd.notna(row.get("year")) else "—", True),
+        ("Season", season, True),
         ("Conference", str(row.get("conf", "") or "—"), False),
         ("Team", str(row.get("team", "") or "—"), False),
         ("Pos", str(row.get("pos", "") or "—"), False),
-        ("Archetype", str(row.get("archetype", "") or "—"), False),
         ("Class", str(row.get("class", "") or "—"), False),
         ("Role", str(row.get("role", "") or "—"), False),
         ("Height", _format_compare_value("height_inches", row.get("height_inches")), True),
@@ -3000,7 +1633,7 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
             ui.div(
                 ui.div(
                     {"class": "historical-profile-comps-head"},
-                    ui.div("Current Player Comps", class_="col-title"),
+                    ui.div(f"{D1_SEASON_LABEL} Player Comparisons", class_="col-title"),
                     ui.div(
                         ui.input_checkbox(
                             "hist_modal_exclude_low_sample_current",
@@ -3030,9 +1663,9 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
     )
     return ui.modal(
         body,
-        title=ui.HTML(
-            f"Player Profile <b>· {source_profile['player_name']}</b> "
-            f"<span class=\"sub\" style=\"margin-left:10px;\">historical player view</span>"
+        title=ui.span(
+            f"{season} Historical Profile ",
+            ui.tags.b(f"· {source_profile['player_name']}"),
         ),
         easy_close=True,
         size="xl",
@@ -3072,7 +1705,7 @@ def historical_current_comps_for_player(
     if pool.empty:
         return []
 
-    pool = _apply_tier_similarity_distance(row, pool)
+    pool = _apply_tier_similarity_distance(row, pool, HISTORICAL_CURRENT_SIMILARITY_NORMS)
     if pool.empty:
         return []
 
@@ -3095,7 +1728,7 @@ def historical_current_comps_for_player(
                 "conf": comp.get("confName", comp.get("conf", "")),
                 "cls": comp.get("cls", ""),
                 "pos": comp.get("pos", ""),
-                "archetype": archetype_label(comp.get("primary_archetype", "")),
+                "archetype": comp.get("archetype_v2_primary_label", ""),
                 "mins_per_game": _as_float(comp.get("mins_per_game")),
                 "pts_per_game": _as_float(comp.get("ppg")),
                 "ast_per_game": _as_float(comp.get("apg")),
@@ -3135,35 +1768,6 @@ def make_similarity_compare_modal(
         profiles.append(future_profile)
 
     compare_grid_cols = f"minmax(0, 1.2fr) {' '.join(['minmax(0, 1fr)' for _ in profiles])}"
-
-    pc_section = ui.div()
-    if comparison_origin == "current":
-        pc_rows = []
-        for key in ("PC1", "PC2", "PC3", "PC4"):
-            if all(key not in profile for profile in profiles):
-                continue
-            row_children = [ui.div(key, class_="compare-stat-label")]
-            for profile in profiles:
-                row_children.append(
-                    ui.div(_format_compare_value("pc", profile.get(key)), class_="compare-stat-value")
-                )
-            pc_rows.append(
-                ui.div(
-                    {"class": "compare-stat-row", "style": f"grid-template-columns:{compare_grid_cols};"},
-                    *row_children,
-                )
-            )
-        if pc_rows:
-            pc_section = ui.div(
-                ui.div("Current Similarity Inputs", class_="compare-section-title"),
-                ui.div(
-                    {"class": "compare-stat-head", "style": f"grid-template-columns:{compare_grid_cols};"},
-                    ui.div("Stat", class_="compare-stat-label"),
-                    *[ui.div(_compare_header_name(profile), class_="compare-stat-player") for profile in profiles],
-                ),
-                *pc_rows,
-                class_="compare-section",
-            )
 
     category_sections = []
     omitted_missing_rows = 0
@@ -3305,7 +1909,6 @@ def make_similarity_compare_modal(
         ui.div(
             {"class": "compare-modal-shell"},
             missing_note,
-            pc_section,
             *category_sections,
         ),
     )
@@ -3323,10 +1926,80 @@ def make_similarity_compare_modal(
     )
 
 
+@lru_cache(maxsize=1)
+def historical_comp_archive():
+    archive = HISTORICAL_PLAYER_INDEX
+    if archive.empty:
+        return archive, {}, {}
+    # Use the same minimum sample as the precomputed historical neighbor tables.
+    eligible = archive.loc[archive["GP"].ge(5) & archive["mins_per_game"].ge(5)].copy()
+    eligible["name_key"] = eligible["player_name"].map(normalize_lookup_key)
+    # Match only unique name/season pairs. Ambiguous names can link different athletes.
+    current = HISTORICAL_CURRENT_POOL
+    current = current.loc[current["gp"].ge(5) & current["mpg"].ge(5)].copy()
+    current["year"] = D1_CURRENT_SEASON
+    following = {}
+    for frame in (eligible, current):
+        unique = ~frame.duplicated(["name_key", "year"], keep=False)
+        for index, name, year, conf in frame.loc[unique, ["name_key", "year", "conf"]].itertuples():
+            following[(name, int(year))] = (conf, index)
+    return eligible, _build_similarity_norms(eligible), (following, current)
+
+
+def snapshot_historical_comps(row, n_comp, pool_key):
+    archive, norms, outcome_data = historical_comp_archive()
+    if archive.empty:
+        return []
+    source = _current_compare_profile_from_row(row)
+    candidates = archive.loc[archive["name_key"].ne(normalize_lookup_key(source["player_name"]))]
+    if pool_key != "all":
+        outcomes, current = outcome_data
+        keys = zip(candidates["name_key"], candidates["year"] + 1)
+        candidates = candidates.loc[[outcomes.get(key, (None,))[0] == pool_key for key in keys]]
+    if candidates.empty:
+        return []
+    matches = _apply_tier_similarity_distance(source, candidates, norms)
+    if matches.empty:
+        return []
+    matches = matches.sort_values(
+        ["historical_distance", "historical_shared_stats", "mins_per_game", "season_player_id"],
+        ascending=[True, False, False, True],
+    ).head(n_comp)
+    comps = []
+    for rank, (_, match) in enumerate(matches.iterrows(), start=1):
+        result = {
+            "rank": rank, "name": match["player_name"], "team": match["team"],
+            "season": int(match["year"]), "conf": match["conf"],
+            "distance": float(match["historical_distance"]),
+        }
+        profiles = {"target": source, "match": match}
+        if pool_key != "all":
+            year = int(match["year"]) + 1
+            conf, index = outcomes[(match["name_key"], year)]
+            if year == D1_CURRENT_SEASON:
+                following = _current_compare_profile_from_row(current.loc[index])
+                following["conf"] = conf
+            else:
+                following = archive.loc[index]
+            result.update(
+                next_name=following["player_name"], next_team=following["team"],
+                next_season=int(following["year"]), next_conf=following["conf"],
+            )
+            profiles["next"] = following
+        for prefix, profile in profiles.items():
+            for _, _, stats in SIMILARITY_COMPARE_CATEGORIES:
+                for stat_key, _ in stats:
+                    result[f"{prefix}_{stat_key}"] = _as_float(profile.get(stat_key))
+            for grade_key in HISTORICAL_COMPARE_GRADE_COLUMNS:
+                result[f"{prefix}_{grade_key}"] = _as_float(profile.get(grade_key))
+        comps.append(result)
+    return comps
+
+
 def historical_comps_for_player(row, n_comp: int = 5, pool_key: str = "all"):
     neighbors_df = HISTORICAL_NEIGHBORS.get(pool_key, HISTORICAL_NEIGHBORS["all"])
-    if neighbors_df.empty:
-        return []
+    if pool_key != "all" or neighbors_df.empty:
+        return snapshot_historical_comps(row, n_comp, pool_key)
     matches = neighbors_df[
         neighbors_df["target_player_name"].eq(str(row["name"]).strip())
         & neighbors_df["target_team"].eq(str(row["team"]).strip())
@@ -3393,10 +2066,10 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
     sims = similar_to_fn(player_id, n_sim=5, metric=similarity_metric)
     historical_comps = (
         historical_comps_for_player(row, pool_key=historical_pool)
-        if division_label == "D-I"
+        if division_label == "D-I" and similarity_view == "historical"
         else []
     )
-    pc   = ARCHETYPE_COLOR.get(row["primary_archetype"], POS_COLOR.get(row["pos"], "#888"))
+    pc = POS_COLOR.get(row["pos"], "#888")
 
     if division_label == "D-I":
         sim_input = "d1_select_similar"
@@ -3483,38 +2156,6 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         ("TS%", row["ts"],  league_avg["ts"],  0.75, lambda v: f"{v*100:.1f}%"),
     ]
     bars = [bar_row(l, pv, av, mx, fmt) for l, pv, av, mx, fmt in bar_defs]
-    archetype_scores = []
-    for score_col, arch in ARCHETYPE_LABELS.items():
-        score = float(row[score_col])
-        color = ARCHETYPE_COLOR[arch]
-        primary_cls = " primary" if arch == row["primary_archetype"] else ""
-        archetype_scores.append(
-            ui.div(
-                {"class": f"arch-score-row{primary_cls}"},
-                ui.div(
-                    ui.span(archetype_label(arch), class_="arch-score-name"),
-                    ui.span(f"{score:.0f}", class_="arch-score-value"),
-                    class_="arch-score-head",
-                ),
-                ui.div(
-                    {"class": "arch-score-track"},
-                    ui.div(
-                        {"class": "arch-score-fill",
-                         "style": f"width:{score:.1f}%;background:{color};"}
-                    ),
-                ),
-            )
-        )
-    qualification_notes = [
-        ("General", row["qual_general_reason"]),
-        ("PG", row["qual_pg_reason"]),
-        ("2-4 Wing", row["qual_wing_reason"]),
-        ("Big", row["qual_big_reason"]),
-    ]
-    qualification_note_ui = [
-        ui.div(ui.tags.b(f"{label}: "), str(note), class_="qual-note")
-        for label, note in qualification_notes
-    ]
     archetype_v2_scores = []
     if division_label == "D-I" and has_archetype_v2:
         for code in ARCHETYPE_V2_ORDER:
@@ -3577,10 +2218,8 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
 
     sim_rows = []
     for i, s in enumerate(sims):
-        sim_row = df[df["id"] == s["id"]]
-        sim_arch = sim_row.iloc[0]["primary_archetype"] if not sim_row.empty else None
-        sim_badge = archetype_label(sim_arch) if sim_arch else s["pos"]
-        sc = ARCHETYPE_COLOR.get(sim_arch, POS_COLOR.get(s["pos"], "#888"))
+        sim_badge = s["pos"]
+        sc = POS_COLOR.get(sim_badge, "#888")
         compare_payload = json.dumps({
             "mode": "current",
             "source_id": player_id,
@@ -3652,6 +2291,8 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                 ui.div(
                     ui.div(comp["name"], class_="nm"),
                     ui.div(*[ui.span(bit) for bit in meta_bits], class_="meta"),
+                    ui.div(f"→ {comp['next_team']} · {comp['next_season']} · {comp['next_conf']}",
+                           class_="following-season") if comp.get("next_team") else None,
                     class_="sim-main",
                 ),
                 ui.div("Compare", class_="sim-action"),
@@ -3686,8 +2327,8 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
     )
     similarity_sub = (
         (
-            "D-I only · players who played in the Big West the following season"
-            if historical_pool == "big_west_next_year"
+            f"D-I · {SIMILARITY_HISTORICAL_POOL_LABELS[historical_pool]} the following season"
+            if historical_pool != "all"
             else "D-I only · full historical pool"
         )
         if show_historical
@@ -3712,13 +2353,8 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                if player_tag_ui else ui.div(),
                ui.div({"class": "bio-grid"},
                       bio_item("Division", division_label),
-                      bio_item("Archetype", archetype_label(row["primary_archetype"])),
-                      bio_item(
-                          "UCSD Position",
-                          str(row.get("archetype_v2_primary_label", "Unavailable"))
-                          if pd.notna(row.get("archetype_v2_primary_label", pd.NA))
-                          else "Unavailable",
-                      ),
+                      bio_item("Archetype", row["archetype_v2_primary_label"])
+                      if division_label == "D-I" and has_archetype_v2 else None,
                       bio_item("Class",    row["cls"]),
                       bio_item("Eligibility Used", str(int(row["eligibility"])), mono=True),
                       bio_item("Height",   height_str(int(row["heightIn"])), mono=True),
@@ -3738,20 +2374,13 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                    *archetype_v2_scores,
                    class_="arch-score-panel",
                ),
-               ui.div(
-                   ui.div("UCSD Position", class_="col-title"),
-                   *archetype_scores,
-                   class_="arch-score-panel",
                ),
-               ui.div(
-                   ui.div("Passed Qualification Parameters", class_="col-title"),
-                   *qualification_note_ui,
-                   class_="arch-score-panel",
-               )),
         ui.div({"class": "detail-col"},
                ui.div(
                    {"class": "statline-header"},
-                   ui.div("Season Statline ", ui.span("2025–26", class_="sub"), class_="col-title"),
+                   ui.div("Season Statline ", ui.span(
+                       D1_SEASON_LABEL if division_label == "D-I" else "2025–26", class_="sub"
+                   ), class_="col-title"),
                    ui.div(
                        {"class": "statline-toggle",
                         "id": stat_view_id},
@@ -3819,22 +2448,27 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                    {
                        "style": "display:block;" if show_historical and division_label == "D-I" else "display:none;"
                    },
-                   ui.input_radio_buttons(
+                   ui.input_select(
                        "modal_similarity_pool",
-                       None,
+                       "Following season conference",
                        choices=SIMILARITY_HISTORICAL_POOL_LABELS,
                        selected=historical_pool,
-                       inline=True,
                    ),
                    class_="sim-metric-control",
                ),
                current_section,
                historical_section))
 
-    return ui.modal(body,
-                    title=ui.HTML(f"Player Profile <b>· {row['name']}</b> "
-                                  f'<span class="div-badge">{division_label}</span>'),
-                    easy_close=True, size="xl", footer=None)
+    return ui.modal(
+        body,
+        title=ui.TagList(
+            ui.HTML(f"Player Profile <b>· {row['name']}</b> "
+                    f'<span class="div-badge">{division_label}</span>'),
+            ui.tags.button(type="button", class_="btn-close ms-3",
+                           **{"data-bs-dismiss": "modal", "aria-label": "Close"}),
+        ),
+        easy_close=True, size="xl", footer=None,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -3849,7 +2483,7 @@ HOVER_TPL = (
 )
 
 def cdata(d):
-    return list(zip(d["name"], d["primary_archetype"].map(archetype_label), d["team"], d["cls"],
+    return list(zip(d["name"], d["pos"].map(POS_LABEL), d["team"], d["cls"],
                     d["ppg"],  d["rpg"], d["apg"],  d["id"]))
 
 def build_traces(
@@ -3864,8 +2498,8 @@ def build_traces(
     clip_y_range=None,
 ):
     traces = []
-    for arch in ARCHETYPE_ORDER:
-        sub  = plot_df[plot_df["primary_archetype"] == arch]
+    for arch in POSITIONS:
+        sub  = plot_df[plot_df["pos"] == arch]
         if sub.empty: continue
         alpha = 0.06 if arch in dimmed_arch else dot_opacity
         rest  = sub[sub["id"] != selected_id] if selected_id else sub
@@ -3885,10 +2519,10 @@ def build_traces(
         if not rest.empty:
             traces.append(go.Scatter(
                 x=rest_x, y=rest_y, mode="markers",
-                marker=dict(size=dot_size, color=ARCHETYPE_COLOR[arch],
+                marker=dict(size=dot_size, color=POS_COLOR[arch],
                             opacity=alpha, line=dict(width=0)),
                 customdata=cdata(rest), hovertemplate=HOVER_TPL,
-                name=archetype_label(arch), showlegend=False))
+                name=POS_LABEL[arch], showlegend=False))
         if not sel.empty:
             r = sel.iloc[0]
             sel_x = float(compress_positive_tail([r["arch_pca_PC1"]])[0]) if compress_pc1_tail else r["arch_pca_PC1"]
@@ -3904,7 +2538,7 @@ def build_traces(
                 hoverinfo="skip", showlegend=False))
             traces.append(go.Scatter(
                 x=[sel_x], y=[sel_y], mode="markers",
-                marker=dict(size=dot_size+4, color=ARCHETYPE_COLOR[arch],
+                marker=dict(size=dot_size+4, color=POS_COLOR[arch],
                             opacity=1.0, line=dict(color="#0f1623", width=1.8)),
                 customdata=[cdata(sel)[0]], hovertemplate=HOVER_TPL,
                 showlegend=False))
@@ -3913,8 +2547,8 @@ def build_traces(
 
 def build_trace_id_map(plot_df, selected_id, dimmed_arch):
     trace_ids = []
-    for arch in ARCHETYPE_ORDER:
-        sub = plot_df[plot_df["primary_archetype"] == arch]
+    for arch in POSITIONS:
+        sub = plot_df[plot_df["pos"] == arch]
         if sub.empty:
             continue
         rest = sub[sub["id"] != selected_id] if selected_id else sub
@@ -4109,16 +2743,20 @@ def hex_to_rgba(hex_color, alpha):
     r, g, b = (int(h[i:i+2], 16) for i in (0, 2, 4))
     return f"rgba({r},{g},{b},{alpha})"
 
-# localStorage keys for the browser-side watchlist. Bump the suffix if the
+# sessionStorage keys for the browser-side watchlist. Bump the suffix if the
 # stored shape ever changes so old payloads are ignored rather than misread.
-WATCHLIST_STORAGE_KEY = "ucsd_watchlist_player_ids_v1"
-WATCHLIST_LINEUP_STORAGE_KEY = "ucsd_watchlist_lineup_candidates_v1"
-TRITON_TRACKER_STORAGE_KEY = "ucsd_triton_tracker_historical_ids_v1"
+WATCHLIST_STORAGE_KEY = "player_dashboard_watchlist_v1"
+TRITON_TRACKER_STORAGE_KEY = "player_dashboard_tracker_v1"
+if D1_PREVIEW_SNAPSHOT:
+    WATCHLIST_STORAGE_KEY += "_d1_preview"
+    TRITON_TRACKER_STORAGE_KEY += "_d1_preview"
 
 
 def watchlist_rows(player_ids):
     rows = []
     for pid in player_ids:
+        if not isinstance(pid, str):
+            continue
         if pid.startswith("d1"):
             df_, div_ = d1_df, "D-I"
         elif pid.startswith("d3"):
@@ -4131,79 +2769,6 @@ def watchlist_rows(player_ids):
         rows.append((pid, row_.iloc[0], df_, div_))
     return sorted(rows, key=lambda x: (x[3], str(x[1]["name"])))
 
-
-def _lineup_text(value, default=""):
-    if pd.isna(value):
-        return default
-    text = str(value).strip()
-    return text if text else default
-
-
-def _lineup_number(value, default=0.0, scale_small=False):
-    num = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-    if pd.isna(num):
-        return float(default)
-    num = float(num)
-    if scale_small and abs(num) <= 1.5:
-        num *= 100.0
-    return num
-
-
-def build_watchlist_lineup_candidates(player_ids):
-    candidates = []
-    for pid, row, _df, div_ in watchlist_rows(player_ids):
-        team = _lineup_text(row.get("team"), "Unknown Team")
-        conf = _lineup_text(row.get("conf"), "")
-        ht_in = int(round(_lineup_number(row.get("heightIn"), default=0)))
-        ht = _lineup_text(row.get("ht"), height_str(ht_in) if ht_in > 0 else "—")
-        bpm = _lineup_number(row.get("bpm"), default=row.get("bpr", 0))
-        adj_bpm = _lineup_number(row.get("adj_bpm"), default=bpm)
-        three_pct = _lineup_number(row.get("tp"), default=0, scale_small=True)
-        ts_pct = _lineup_number(row.get("ts"), default=0, scale_small=True)
-        ftr = _lineup_number(row.get("ftr"), default=0)
-        prpgi = _lineup_number(row.get("porpag"), default=row.get("prpgi", 0))
-        ind_drtg = _lineup_number(row.get("adj_drtg"), default=row.get("indDrtg", 102.5))
-        candidate = {
-            "lineupId": f"watchlist_{pid}",
-            "sourceId": pid,
-            "name": _lineup_text(row.get("name"), "Unknown Player"),
-            "team": team,
-            "conf": conf,
-            "division": div_,
-            "num": _lineup_text(row.get("num"), "–"),
-            "pos": _lineup_text(row.get("pos"), "G/F"),
-            "yr": _lineup_text(row.get("cls"), ""),
-            "ht": ht,
-            "htIn": ht_in,
-            "bpr": bpm,
-            "adjBpr": adj_bpm,
-            "obpr": _lineup_number(row.get("obpm"), default=row.get("obpr", 0)),
-            "dbpr": _lineup_number(row.get("dbpm"), default=row.get("dbpr", 0)),
-            "prpgi": prpgi,
-            "ts": ts_pct,
-            "usg": _lineup_number(row.get("usg"), default=0, scale_small=True),
-            "threeRate": _lineup_number(row.get("three_share"), default=0),
-            "threePct": three_pct,
-            "arate": _lineup_number(row.get("assist_creation"), default=0),
-            "torate": _lineup_number(row.get("tov_pct"), default=0),
-            "stl": _lineup_number(row.get("stl_pct"), default=row.get("stl_arch", 0)),
-            "blk": _lineup_number(row.get("blk_pct"), default=row.get("blk_arch", 0)),
-            "dreb": _lineup_number(row.get("drb_pct"), default=row.get("dreb_arch", 0)),
-            "oreb": _lineup_number(row.get("orb_pct"), default=row.get("orb", 0)),
-            "ftr": ftr,
-            "indDrtg": ind_drtg,
-            "note": (
-                f"<strong>{html.escape(_lineup_text(row.get('name'), 'Unknown Player'))}"
-                f" — {html.escape(team)}"
-                f"{f' ({html.escape(conf)})' if conf else ''}"
-                f" · {html.escape(div_)} · {html.escape(_lineup_text(row.get('cls'), ''))}"
-                f" · {html.escape(ht)}</strong><br>"
-                f"BPM: {adj_bpm:+.1f} · TS%: {ts_pct:.1f} · PRPG!: {prpgi:+.1f}"
-                f" · 3PT%: {three_pct:.1f} · DRtg: {ind_drtg:.1f}"
-            ),
-        }
-        candidates.append(candidate)
-    return candidates
 
 def make_watchlist_radar(player_ids, stat_keys=None):
     fig = go.Figure()
@@ -4298,14 +2863,14 @@ def make_watchlist_radar(player_ids, stat_keys=None):
 
 def legend_html(dimmed_arch):
     parts = []
-    for arch in ARCHETYPE_ORDER:
+    for arch in POSITIONS:
         cls = "legend-item dim" if arch in dimmed_arch else "legend-item"
-        col = ARCHETYPE_COLOR[arch]
+        col = POS_COLOR[arch]
         parts.append(
             f'<div class="{cls}" onclick="Shiny.setInputValue(\'toggle_dim\','
             f'\'{arch}\',{{priority:\'event\'}})">'
             f'<span class="swatch" style="background:{col}"></span>'
-            f'<span>{archetype_label(arch)}</span></div>')
+            f'<span>{POS_LABEL[arch]}</span></div>')
     parts.append('<span class="legend-hint"></span>')
     return "".join(parts)
 
@@ -4484,31 +3049,13 @@ def make_sidebar(prefix, df, conferences):
     return ui.div(
         {"class": "sidebar"},
         ui.div("Filters", class_="sb-title"),
+        snapshot_note(D1["retrieved_at"]) if prefix == "d1" else None,
         low_sample_toggle,
         ui.div(ui.div("Search by name", class_="sb-section-head"),
                ui.input_text(f"{prefix}_q", None, placeholder="e.g. Marcus Jackson"),
                class_="sb-section"),
-        ui.div(ui.div("Qualified UCSD Position", class_="sb-section-head"),
-               ui.input_select(
-                   f"{prefix}_qualification_filter",
-                   None,
-                   choices=QUALIFICATION_FILTERS,
-                   selected="none",
-               ),
-               class_="sb-section"),
         transfer_tag_filter,
         recruiting_tag_filter,
-        ui.div(ui.div(ui.span("Most Similar UCSD Position"),
-                      ui.tags.button("clear", class_="clear-btn",
-                          onclick=f"Shiny.setInputValue('{prefix}_clear_arch',Math.random())"),
-                      class_="sb-section-head"),
-               ui.input_checkbox_group(f"{prefix}_archetypes", None,
-                                       choices={a: archetype_label(a) for a in ARCHETYPE_ORDER}),
-               class_="sb-section"),
-        ui.div(ui.div("Minimum UCSD Position Score", class_="sb-section-head"),
-               ui.input_slider(f"{prefix}_score_min", None, min=0, max=100,
-                               value=0, step=1),
-               class_="sb-section"),
         archetype_v2_filter,
         archetype_v2_score_filter,
         ui.div(ui.div(ui.span("Position"),
@@ -4687,26 +3234,6 @@ def make_plot_area(prefix):
                output_widget(f"{prefix}_scatter")),
     )
 
-def apply_qualification_filter(df, mode):
-    mode = mode or "none"
-    qual_col = QUALIFICATION_FILTER_COLUMNS.get(mode)
-    if qual_col is None or qual_col not in df.columns:
-        return df
-    return df[df[qual_col]]
-
-def apply_archetype_score_filter(df, mode, min_score):
-    mode = mode or "none"
-    score_col = {
-        "pg": "score_pg_combo_qualified_pool",
-        "wing": "score_wing_2_4_qualified_pool",
-        "big": "score_stretch_big_qualified_pool",
-    }.get(mode, "primary_score")
-    if score_col not in df.columns:
-        score_col = "primary_score"
-    scores = pd.to_numeric(df[score_col], errors="coerce").fillna(-1)
-    return df[scores >= min_score]
-
-
 def apply_archetype_v2_score_filter(df, min_score):
     if "archetype_v2_primary_weight" not in df.columns:
         return df
@@ -4729,146 +3256,98 @@ def apply_single_tag_filter(df, tag):
     return df
 
 
-def qualification_diagnostic_items(df, mode):
-    mode = mode or "none"
-    total = len(df)
-    if mode == "none" or total == 0:
-        return []
-
-    def item(label, mask):
-        passed = int(mask.fillna(False).sum())
-        removed = total - passed
-        return {
-            "label": label,
-            "passed": passed,
-            "removed": removed,
-            "removed_pct": removed / total * 100,
-            "remaining_pct": passed / total * 100,
-        }
-
-    t = QUALIFICATION_CONFIG["thresholds"]
-    if mode == "general":
-        is_guard = df["pos"].isin(["G", "G/F"])
-        has_true_dreb_pct = df["dreb_source"].eq("DRB_pct")
-        dreb_ok = np.where(
-            has_true_dreb_pct,
-            np.where(
-                is_guard,
-                df["dreb_arch"] >= t["general"]["guard_dreb_raw"],
-                df["dreb_arch"] >= t["general"]["nonguard_dreb_raw"],
-            ),
-            df["DRB_pct_pctile"] >= t["general"]["ast_tov_pctile"],
-        )
-        return [
-            item("AST% pctile >= 70", df["AST_pct_pctile"] >= t["general"]["ast_pctile"]),
-            item("eFG% >= 50", df["efg"] >= t["general"]["efg"]),
-            item("3P% >= 30", df["tp"] >= t["general"]["three_pct"]),
-            item("AST/TO pctile >= 50", df["AST_TOV_pctile"] >= t["general"]["ast_tov_pctile"]),
-            item("DREB requirement", pd.Series(dreb_ok, index=df.index)),
-            item("General filter", df["qual_general"]),
-        ]
-    if mode == "pg":
-        return [
-            item("AST% pctile >= 70", df["AST_pct_pctile"] >= t["pg"]["ast_pctile"]),
-            item("AST/TO pctile >= 70", df["AST_TOV_pctile"] >= t["pg"]["ast_tov_pctile"]),
-            item("3P% >= 33", df["tp"] >= t["pg"]["three_pct"]),
-            item("3P rate >= 30", df["three_share"] >= t["pg"]["three_rate"]),
-            item("2P% pctile >= 70", df["2P_pct_pctile"] >= t["pg"]["exception_two_pct_pctile"]),
-            item("PG filter", df["qual_pg_combo"]),
-        ]
-    if mode == "wing":
-        return [
-            item("DREB pctile >= 70", df["DRB_pct_pctile"] >= t["wing"]["dreb_pctile"]),
-            item("3P% >= 33", df["tp"] >= t["wing"]["three_pct"]),
-            item("3P rate >= 30", df["three_share"] >= t["wing"]["three_rate"]),
-            item("AST/TO pctile >= 50", df["AST_TOV_pctile"] >= t["wing"]["ast_tov_pctile"]),
-            item("Wing filter", df["qual_wing_2_4"]),
-        ]
-    if mode == "big":
-        return [
-            item("Height >= 6'7\"", df["heightIn"] >= t["big"]["height"]),
-            item("DREB pctile >= 70", df["DRB_pct_pctile"] >= t["big"]["dreb_pctile"]),
-            item("3P% >= 30", df["tp"] >= t["big"]["three_pct"]),
-            item("3P rate >= 25", df["three_share"] >= t["big"]["three_rate"]),
-            item("AST/TO pctile >= 50", df["AST_TOV_pctile"] >= t["big"]["ast_tov_pctile"]),
-            item("Big filter", df["qual_stretch_big"]),
-        ]
-    return []
-
-def make_qualification_diagnostics(df, mode):
-    items = qualification_diagnostic_items(df, mode)
-    if not items:
-        return ui.div()
-    rows = [
-        ui.div(
-            f"{x['label']}: {x['passed']} pass, {x['removed']} removed "
-            f"({x['removed_pct']:.0f}% removed, {x['remaining_pct']:.0f}% remain)",
-            class_="qual-diag-row",
-        )
-        for x in items
-    ]
-    extras = []
-    if mode == "general":
-        extras = [
-            ui.div(
-                f"Standard path: {int(df['qual_general_standard'].sum())} · "
-                f"Exception path: {int(df['qual_general_exception'].sum())}",
-                class_="qual-diag-row",
-            )
-        ]
-    elif mode == "pg":
-        extras = [
-            ui.div(
-                f"Standard path: {int(df['qual_pg_standard'].sum())} · "
-                f"Exception path: {int(df['qual_pg_exception'].sum())}",
-                class_="qual-diag-row",
-            )
-        ]
-    return ui.div(
-        ui.div("Threshold diagnostics", class_="qual-diag-title"),
-        *rows,
-        *extras,
-        class_="qual-diag",
-    )
-
 # ─────────────────────────────────────────────────────────────────────────
 # APP UI
 # ─────────────────────────────────────────────────────────────────────────
+
+def dashboard_tab(tab, label, *, selected=False):
+    return ui.tags.button(
+        label, id=f"btn-{tab}", type="button",
+        class_=f"tab-btn active-{tab}" if selected else "tab-btn",
+        aria_controls=f"{tab}-tab", aria_current="page" if selected else None,
+        onclick=f"switchTab('{tab}')",
+    )
+
+
+def dashboard_menu(label, *pages, primary=None):
+    return ui.div(
+        primary,
+        ui.tags.details(
+            ui.tags.summary(
+                label if primary is None else None,
+                ui.span("▾", class_="tab-menu-caret", aria_hidden="true"),
+                class_="tab-btn tab-menu-toggle",
+                aria_label=f"{label} pages" if primary is not None else None,
+            ),
+            ui.div(*pages, class_="tab-menu-pages"),
+            class_="tab-menu",
+        ),
+        class_="tab-group tab-group-more" if primary is None else "tab-group",
+    )
+
 
 app_ui = ui.page_fluid(
     ui.tags.head(
         ui.tags.link(rel="stylesheet",
             href="https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;0,8..60,700;1,8..60,400;1,8..60,500&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"),
         ui.include_css(str(HERE / "www" / "styles.css"), method="inline"),
+        ui.include_css(str(HERE / "ratings" / "page" / "styles.css"), method="inline"),
         ui.tags.style("""
             /* ── Tab bar ─────────────────────────────────────── */
             #tab-switcher {
-                display:flex; gap:4px; align-items:center;
+                position:relative; z-index:2;
+                display:flex; flex-wrap:wrap; gap:0 4px; align-items:center;
                 padding:0 28px; background:var(--bg);
                 border-bottom:1px solid var(--rule);
-                height:38px; flex-shrink:0;
-                overflow-x:auto; overflow-y:hidden; white-space:nowrap;
+                min-height:38px; flex-shrink:0; white-space:nowrap;
             }
             .tab-btn {
                 font-family:var(--sans); font-size:11px; font-weight:600;
                 letter-spacing:.10em; text-transform:uppercase;
-                color:var(--ink-3); background:none; border:none;
+                color:var(--ink-2); background:none; border:none;
                 border-bottom:2px solid transparent;
                 padding:0 14px; height:38px; cursor:pointer;
                 flex:0 0 auto;
                 transition:color .15s, border-color .15s;
             }
-            .tab-btn:hover     { color:var(--ink-2); }
+            .tab-btn:hover     { color:var(--ink); }
             .tab-btn.active-d1 { color:#4a9eed;       border-bottom-color:#4a9eed; }
+            .tab-btn.active-ratings { color:var(--accent); border-bottom-color:var(--accent); }
             .tab-btn.active-d2 { color:var(--accent);  border-bottom-color:var(--accent); }
             .tab-btn.active-d3 { color:#e8a44a;        border-bottom-color:#e8a44a; }
             .tab-btn.active-info { color:var(--ink);    border-bottom-color:var(--ink); }
             .tab-btn.active-wl { color:#7cc47a;         border-bottom-color:#7cc47a; }
-            .tab-btn.active-ucsd { color:#8a5f0e;       border-bottom-color:#8a5f0e; }
             .tab-btn.active-hist { color:#c9d6f0;       border-bottom-color:#c9d6f0; }
             .tab-btn.active-sim-beta { color:#f0cb67;   border-bottom-color:#f0cb67; }
             .tab-btn.active-triton { color:#c8a84b;     border-bottom-color:#c8a84b; }
-            .tab-sep { width:1px; height:16px; background:var(--rule-2); margin:0 4px; }
+            .tab-group { display:flex; position:relative; align-items:center; }
+            .tab-group > .tab-btn { padding-right:4px; }
+            .tab-menu-toggle { display:flex; align-items:center; gap:6px; list-style:none; }
+            .tab-menu-toggle::-webkit-details-marker { display:none; }
+            .tab-group:not(.tab-group-more) .tab-menu-toggle { padding:0 10px 0 6px; }
+            .tab-menu-caret { display:inline-block; }
+            .tab-menu[open] .tab-menu-caret { transform:rotate(180deg); }
+            .tab-group:has(.tab-menu [aria-current="page"]) > .tab-btn,
+            .tab-group-more:has([aria-current="page"]) .tab-menu-toggle {
+                color:var(--accent); border-bottom-color:var(--accent);
+            }
+            .tab-menu-pages {
+                position:absolute; top:100%; left:0; min-width:100%;
+                display:grid; gap:2px; padding:6px;
+                border:1px solid var(--rule); border-radius:8px;
+                background:var(--bg-2); box-shadow:0 8px 24px #0004;
+            }
+            .tab-group-more .tab-menu-pages { left:auto; right:0; }
+            .tab-menu-pages .tab-btn { text-align:left; border-radius:4px; }
+            .tab-menu-pages .tab-btn:hover { background:var(--bg); }
+            #tab-switcher .tab-btn:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+            @media (max-width: 760px) {
+                #tab-switcher { padding:0 8px; }
+                .tab-group { position:static; }
+                .tab-menu-pages, .tab-group-more .tab-menu-pages {
+                    left:8px; right:8px; min-width:0;
+                }
+            }
             .build-stamp {
                 display:inline-flex; align-items:center; width:fit-content;
                 margin-top:10px; padding:6px 10px;
@@ -5395,6 +3874,20 @@ app_ui = ui.page_fluid(
             .wl-remove:hover { color:var(--accent); }
 
             /* ── Tab panels ────────────────────────────────────── */
+            #dashboard-source-dates {
+                background: var(--bg);
+                color: var(--ink-3);
+                font-size: 11px;
+                line-height: 1.5;
+                padding: 5px 16px;
+                border-bottom: 1px solid var(--rule-2);
+            }
+            .dashboard-source-date {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 2px 16px;
+            }
+            .dashboard-source-date[hidden] { display: none; }
             #tab-content {
                 flex:1; overflow:hidden;
                 display:flex; flex-direction:column;
@@ -5730,7 +4223,7 @@ app_ui = ui.page_fluid(
             .similarity-beta-table-head,
             .similarity-beta-row {
                 display:grid;
-                grid-template-columns:32px 42px minmax(0, 1fr) 48px 48px 48px;
+                grid-template-columns:32px minmax(0, 1fr) 48px 48px 48px;
                 gap:10px;
                 align-items:center;
             }
@@ -5863,1047 +4356,14 @@ app_ui = ui.page_fluid(
                 }
                 .similarity-beta-table-head,
                 .similarity-beta-row {
-                    grid-template-columns:28px 38px minmax(0, 1fr) 38px 38px 38px;
+                    grid-template-columns:28px minmax(0, 1fr) 38px 38px 38px;
                 }
             }
 
-            /* ── Triton Zone tracker ───────────────────────────── */
-            .triton-shell {
-                padding:26px 28px 34px;
-                display:flex;
-                flex-direction:column;
-                gap:18px;
-            }
-            .triton-header-card,
-            .triton-table-card {
-                border:1px solid var(--rule);
-                background:rgba(19,27,41,.72);
-            }
-            .triton-header-card {
-                padding:24px 24px 18px;
-            }
-            .triton-title {
-                font-family:var(--serif);
-                font-size:44px;
-                line-height:1;
-                color:var(--ink);
-                margin-bottom:10px;
-            }
-            .triton-lede {
-                color:var(--ink-2);
-                font-size:13px;
-                line-height:1.6;
-                max-width:880px;
-                margin-bottom:20px;
-            }
-            .triton-filter-row {
-                display:grid;
-                grid-template-columns:repeat(5, minmax(0, 1fr));
-                gap:18px 22px;
-                align-items:start;
-            }
-            .triton-filter-row--second {
-                margin-top:16px;
-                padding-top:16px;
-                border-top:1px solid var(--rule);
-                grid-template-columns:minmax(0,1.7fr) repeat(3, minmax(0,1fr)) minmax(0,.7fr);
-            }
-            .triton-filter-title,
-            .triton-results-head,
-            .triton-table th {
-                font-family:var(--sans);
-                text-transform:uppercase;
-                letter-spacing:.10em;
-            }
-            .triton-filter-title {
-                color:var(--ink-2);
-                font-size:11px;
-                font-weight:700;
-                margin-bottom:8px;
-            }
-            .triton-header-card .shiny-input-container {
-                margin-bottom:0;
-                width:100%;
-            }
-            .triton-header-card input[type="text"],
-            .triton-header-card input[type="number"],
-            .triton-header-card select {
-                background:rgba(10,16,27,.7) !important;
-                border:1px solid var(--rule) !important;
-                color:var(--ink) !important;
-                border-radius:0 !important;
-                min-height:38px !important;
-                box-shadow:none !important;
-                font-family:var(--mono);
-                font-size:12px;
-            }
-            .triton-header-card .selectize-control {
-                margin-bottom:0;
-                padding:0 !important;
-                background:transparent !important;
-                box-shadow:none !important;
-                width:100% !important;
-            }
-            .triton-header-card .selectize-control .selectize-input {
-                background:rgba(10,16,27,.7) !important;
-                border:1px solid var(--rule) !important;
-                color:var(--ink) !important;
-                border-radius:0 !important;
-                min-height:38px !important;
-                box-shadow:none !important;
-                padding:6px 10px !important;
-                font-size:12px;
-                display:flex;
-                align-items:center;
-                flex-wrap:wrap;
-                gap:5px;
-            }
-            /* Selectize renders its own type="text" input inside the control;
-               without this it picks up the boxed field styling above and draws
-               a second border inside the first. */
-            .triton-header-card .selectize-input input[type="text"] {
-                background:transparent !important;
-                border:none !important;
-                min-height:0 !important;
-                height:auto !important;
-                padding:0 !important;
-                color:var(--ink) !important;
-            }
-            .triton-header-card .selectize-input > .item {
-                background:rgba(200,168,75,.16) !important;
-                border:1px solid rgba(200,168,75,.4) !important;
-                color:var(--ink) !important;
-                border-radius:2px;
-                padding:1px 6px !important;
-            }
-            .triton-header-card input::placeholder {
-                color:var(--ink-3) !important;
-                opacity:1;
-            }
-            .triton-header-card .selectize-input > input::placeholder {
-                color:var(--ink-3) !important;
-                opacity:1;
-            }
-            .triton-header-card .selectize-dropdown {
-                background:#111a2b !important;
-                border:1px solid var(--rule) !important;
-                color:var(--ink) !important;
-                font-size:12px;
-            }
-            .triton-header-card .selectize-dropdown .active {
-                background:rgba(200,168,75,.18) !important;
-                color:var(--ink) !important;
-            }
-            .triton-header-card .irs--shiny .irs-bar,
-            .triton-header-card .irs--shiny .irs-single,
-            .triton-header-card .irs--shiny .irs-from,
-            .triton-header-card .irs--shiny .irs-to {
-                background:var(--accent) !important;
-                border-color:var(--accent) !important;
-                color:#0f1623 !important;
-            }
-            .triton-header-card .irs--shiny .irs-line {
-                background:var(--rule-2) !important;
-            }
-            .triton-header-card .irs--shiny .irs-min,
-            .triton-header-card .irs--shiny .irs-max,
-            .triton-header-card .irs--shiny .irs-grid-text {
-                color:var(--ink-3) !important;
-                background:transparent !important;
-            }
-            .triton-filter-field--wide .radio-inline,
-            .triton-filter-field--wide .shiny-options-group label {
-                color:var(--ink-2);
-                font-size:12px;
-                margin-right:14px;
-            }
-            .triton-filter-field--wide .checkbox label {
-                color:var(--ink-3);
-                font-size:11px;
-                display:flex;
-                align-items:center;
-                gap:7px;
-                margin-top:8px;
-            }
-            .triton-more {
-                margin-top:18px;
-                border-top:1px solid var(--rule);
-                padding-top:14px;
-            }
-            .triton-more > summary {
-                cursor:pointer;
-                color:var(--accent);
-                font-family:var(--sans);
-                font-size:11px;
-                font-weight:700;
-                letter-spacing:.10em;
-                text-transform:uppercase;
-                list-style:none;
-            }
-            .triton-more > summary::before {
-                content:"+ ";
-                font-family:var(--mono);
-            }
-            .triton-more[open] > summary::before {
-                content:"− ";
-            }
-            .triton-more-note {
-                color:var(--ink-3);
-                font-size:12px;
-                line-height:1.55;
-                margin:10px 0 14px;
-                max-width:820px;
-            }
-            .triton-more-subhead {
-                margin:22px 0 8px;
-                color:var(--ink-2);
-                font-family:var(--sans);
-                font-size:11px;
-                font-weight:700;
-                letter-spacing:.10em;
-                text-transform:uppercase;
-            }
-            .triton-more-archhead {
-                display:flex;
-                align-items:baseline;
-                gap:10px;
-                flex-wrap:wrap;
-                margin:12px 0 8px;
-            }
-            .triton-more-arch {
-                color:var(--ink);
-                font-family:var(--serif);
-                font-size:17px;
-            }
-            .triton-threshold-grid {
-                display:grid;
-                grid-template-columns:repeat(auto-fill, minmax(170px, 1fr));
-                gap:14px 20px;
-            }
-            .triton-threshold-grid--weights {
-                grid-template-columns:repeat(auto-fill, minmax(210px, 1fr));
-            }
-            /* Hints wrap to two lines at some widths, so let the grid row
-               stretch and push every input to the bottom of its cell instead
-               of leaving one field sitting lower than its neighbours. */
-            .triton-threshold-field,
-            .triton-weight-field {
-                display:flex;
-                flex-direction:column;
-                height:100%;
-            }
-            .triton-threshold-field .shiny-input-container,
-            .triton-weight-field .shiny-input-container {
-                margin-top:auto;
-            }
-            .triton-threshold-head {
-                display:flex;
-                align-items:baseline;
-                align-content:flex-start;
-                gap:8px;
-                margin-bottom:6px;
-                flex-wrap:wrap;
-            }
-            .triton-threshold-name {
-                color:var(--ink);
-                font-family:var(--mono);
-                font-size:12px;
-                font-weight:500;
-            }
-            .triton-threshold-hint {
-                color:var(--ink-3);
-                font-size:11px;
-            }
-            .triton-weight-field .shiny-text-output {
-                color:var(--accent);
-                font-family:var(--mono);
-                font-size:11px;
-            }
-            .triton-reset-btn {
-                margin-top:18px;
-                background:transparent;
-                color:var(--ink-2);
-                border:1px solid var(--rule-2);
-                border-radius:999px;
-                padding:7px 16px;
-                font-family:var(--sans);
-                font-size:10px;
-                font-weight:700;
-                letter-spacing:.10em;
-                text-transform:uppercase;
-                cursor:pointer;
-            }
-            .triton-reset-btn:hover {
-                color:var(--accent);
-                border-color:var(--accent);
-            }
-            .triton-results-head {
-                display:flex;
-                justify-content:space-between;
-                align-items:baseline;
-                gap:16px;
-                flex-wrap:wrap;
-                color:var(--ink-2);
-                font-size:11px;
-                font-weight:700;
-            }
-            .triton-results-note {
-                color:var(--ink-3);
-                font-weight:400;
-                letter-spacing:.04em;
-                text-transform:none;
-                font-size:12px;
-            }
-            .triton-table-card {
-                overflow-x:auto;
-            }
-            .triton-table {
-                width:100%;
-                border-collapse:collapse;
-                min-width:1280px;
-            }
-            .triton-table th,
-            .triton-table td {
-                padding:11px 12px;
-                border-bottom:1px solid rgba(89,113,154,.18);
-                text-align:left;
-                vertical-align:middle;
-                font-family:var(--mono);
-                font-size:12px;
-                color:var(--ink-2);
-                white-space:nowrap;
-            }
-            .triton-table th {
-                font-family:var(--sans);
-                font-size:10px;
-                font-weight:700;
-                color:var(--ink-2);
-                background:rgba(14,20,33,.94);
-                position:sticky;
-                top:0;
-                z-index:1;
-            }
-            .triton-table th button {
-                background:none;
-                border:none;
-                color:inherit;
-                font:inherit;
-                letter-spacing:inherit;
-                text-transform:inherit;
-                cursor:pointer;
-                padding:0;
-            }
-            .triton-table tbody tr {
-                cursor:pointer;
-                transition:background .14s ease;
-            }
-            .triton-table tbody tr:hover {
-                background:rgba(73,106,164,.12);
-            }
-            .triton-table tbody tr.is-selected {
-                background:rgba(200,168,75,.12);
-            }
-            .triton-col-rank {
-                width:46px;
-                color:var(--ink-3);
-            }
-            .triton-col-war {
-                min-width:96px;
-            }
-            .triton-table-player {
-                font-family:var(--serif);
-                font-size:16px;
-                color:var(--ink);
-            }
-            .triton-table-meta {
-                margin-top:3px;
-                color:var(--ink-3);
-                font-family:var(--mono);
-                font-size:10px;
-            }
-            .triton-war-value {
-                color:var(--accent);
-                font-size:14px;
-                font-weight:500;
-            }
-            .triton-war-track {
-                margin-top:4px;
-                height:4px;
-                width:84px;
-                background:var(--rule-2);
-            }
-            .triton-war-fill {
-                height:100%;
-                background:var(--accent);
-            }
-            .triton-zone-badge {
-                display:inline-block;
-                padding:2px 7px;
-                border-radius:999px;
-                border:1px solid var(--rule-2);
-                color:var(--ink-3);
-                font-size:11px;
-            }
-            .triton-zone-badge.is-full {
-                border-color:#4f9d69;
-                background:rgba(79,157,105,.16);
-                color:#8fd6a6;
-            }
-            .triton-metric {
-                display:inline-block;
-                padding:2px 6px;
-                border-radius:3px;
-            }
-            .triton-metric.is-pass {
-                background:rgba(79,157,105,.18);
-                color:#8fd6a6;
-            }
-            .triton-metric.is-miss {
-                color:var(--ink-3);
-            }
-            .triton-arch-tags {
-                display:flex;
-                gap:5px;
-                flex-wrap:wrap;
-            }
-            .triton-arch-tag {
-                display:inline-block;
-                padding:2px 7px;
-                border-radius:999px;
-                border:1px solid var(--accent);
-                color:var(--accent);
-                font-size:10px;
-                letter-spacing:.04em;
-            }
-            .triton-arch-tag.is-warn {
-                border-color:rgba(200,168,75,.45);
-                color:#f0d58a;
-                background:rgba(200,168,75,.12);
-            }
-            .triton-modal-grid {
-                display:grid;
-                grid-template-columns:repeat(auto-fit, minmax(58px, 1fr));
-                gap:8px;
-                margin:12px 0 10px;
-            }
-            .triton-modal-cell {
-                border:1px solid var(--rule);
-                background:rgba(10,16,27,.5);
-                padding:7px 8px;
-            }
-            .triton-modal-cell .k {
-                color:var(--ink-3);
-                font-family:var(--sans);
-                font-size:9px;
-                font-weight:700;
-                letter-spacing:.08em;
-                text-transform:uppercase;
-            }
-            .triton-modal-cell .v {
-                margin-top:3px;
-                font-family:var(--mono);
-                font-size:13px;
-                color:var(--ink-2);
-            }
-            .triton-modal-cell .v.is-pass {
-                color:#8fd6a6;
-            }
-            .triton-modal-cell .v.is-miss {
-                color:var(--ink-3);
-            }
-            .triton-modal-cell .s {
-                margin-top:2px;
-                color:var(--ink-3);
-                font-family:var(--mono);
-                font-size:9px;
-            }
-            .triton-empty {
-                padding:22px 24px;
-                color:var(--ink-3);
-                border:1px solid var(--rule);
-                background:rgba(19,27,41,.72);
-            }
-
-            /* ── Historical beta tab ── */
-            .historical-shell {
-                padding:26px 28px 34px;
-                display:flex;
-                flex-direction:column;
-                gap:18px;
-                flex:0 0 auto;
-                min-height:min-content;
-            }
-            .historical-header-card,
-            .historical-table-card,
-            .historical-comps-card {
-                border:1px solid var(--rule);
-                background:rgba(19,27,41,.72);
-            }
-            .historical-header-card {
-                padding:24px 24px 18px;
-            }
-            .historical-title {
-                font-family:var(--serif);
-                font-size:48px;
-                line-height:1;
-                color:var(--ink);
-                margin-bottom:22px;
-            }
-            .historical-search-label,
-            .historical-filter-title,
-            .historical-results-head,
-            .historical-table th {
-                font-family:var(--sans);
-                text-transform:uppercase;
-                letter-spacing:.10em;
-            }
-            .historical-search-label,
-            .historical-filter-title {
-                color:var(--ink-2);
-                font-size:11px;
-                font-weight:700;
-                margin-bottom:8px;
-            }
-            .historical-height-note {
-                color:var(--ink-3);
-                font-family:var(--mono);
-                font-size:11px;
-                margin-bottom:6px;
-            }
-            .historical-header-card .shiny-input-container {
-                margin-bottom:0;
-            }
-            .historical-header-card input[type="text"] {
-                background:rgba(10,16,27,.7) !important;
-                border:1px solid var(--rule) !important;
-                color:var(--ink) !important;
-                border-radius:0 !important;
-                min-height:44px !important;
-                box-shadow:none !important;
-            }
-            .historical-header-card .selectize-control {
-                margin-bottom:0;
-                padding:0 !important;
-                border:none !important;
-                background:transparent !important;
-                box-shadow:none !important;
-                width:100% !important;
-                min-height:0 !important;
-            }
-            .historical-header-card .selectize-control .selectize-input {
-                background:transparent !important;
-                border:none !important;
-                border-bottom:1px solid rgba(89,113,154,.34) !important;
-                color:var(--ink) !important;
-                border-radius:0 !important;
-                min-height:48px !important;
-                box-shadow:none !important;
-                display:flex;
-                align-items:center;
-                align-content:center;
-                gap:6px;
-                padding:10px 34px 12px 18px !important;
-                width:100% !important;
-                outline:none !important;
-            }
-            .historical-header-card .selectize-control.multi .selectize-input {
-                min-height:48px !important;
-                padding:10px 34px 12px 18px !important;
-            }
-            .historical-header-card .selectize-control .selectize-input.input-active,
-            .historical-header-card .selectize-control .selectize-input.dropdown-active,
-            .historical-header-card .selectize-control .selectize-input.focus {
-                background:transparent !important;
-                border:none !important;
-                box-shadow:none !important;
-            }
-            .historical-header-card .selectize-dropdown {
-                background:#131b29;
-                border-color:var(--rule);
-                color:var(--ink);
-            }
-            .historical-header-card .selectize-input.items {
-                display:flex !important;
-                flex-wrap:wrap !important;
-                gap:6px !important;
-                align-items:center !important;
-                min-height:48px !important;
-                padding:10px 34px 12px 18px !important;
-            }
-            .historical-header-card .selectize-input > .item {
-                background:rgba(73,106,164,.16) !important;
-                color:var(--ink) !important;
-                border:1px solid rgba(89,113,154,.34) !important;
-                border-radius:0 !important;
-                padding:4px 6px !important;
-                text-shadow:none !important;
-                max-width:100%;
-                font-family:var(--mono);
-                font-size:11px;
-                line-height:1.2;
-                margin:2px 4px 2px 0 !important;
-            }
-            .historical-header-card .selectize-input.items.not-full > input {
-                min-width:0 !important;
-            }
-            .historical-header-card .selectize-input.items > input,
-            .historical-header-card .selectize-input.items.full > input,
-            .historical-header-card .selectize-input input::placeholder {
-                color:var(--ink-3) !important;
-                opacity:1 !important;
-            }
-            .historical-header-card .selectize-control .selectize-input > input {
-                color:var(--ink) !important;
-                font-family:var(--sans) !important;
-                font-size:16px !important;
-                margin:0 !important;
-                flex:1 1 100% !important;
-                width:100% !important;
-                line-height:1.45 !important;
-                padding:0 !important;
-            }
-            .historical-header-card .selectize-control.single .selectize-input:after,
-            .historical-header-card .selectize-control.multi .selectize-input:after {
-                border-color:var(--ink-3) transparent transparent transparent !important;
-                right:12px !important;
-                top:50% !important;
-                margin-top:-2px !important;
-            }
-            .historical-header-card input[type="text"] {
-                width:100%;
-                padding:11px 14px;
-                font-family:var(--sans);
-                font-size:16px;
-            }
-            .historical-filter-row {
-                display:grid;
-                grid-template-columns:repeat(12, minmax(0, 1fr));
-                gap:16px;
-                margin-top:16px;
-                align-items:start;
-            }
-            .historical-filter-field {
-                grid-column:span 2;
-                min-width:0;
-            }
-            .historical-filter-field--slider {
-                grid-column:span 3;
-            }
-            .historical-more-filters {
-                margin-top:18px;
-                border-top:1px solid var(--rule);
-                padding-top:14px;
-                display:block;
-            }
-            .historical-more-filters summary {
-                cursor:pointer;
-                list-style:none;
-                color:var(--ink);
-                font-family:var(--serif);
-                font-size:20px;
-                display:inline-flex;
-                align-items:center;
-                gap:8px;
-                padding:2px 0;
-            }
-            .historical-more-filters summary::before {
-                content:"+";
-                font-family:var(--mono);
-                font-size:16px;
-                color:var(--ink-2);
-            }
-            .historical-more-filters[open] summary::before {
-                content:"−";
-            }
-            .historical-more-filters summary::-webkit-details-marker {
-                display:none;
-            }
-            .historical-filter-row--additional {
-                margin-top:14px;
-            }
-            .historical-filter-row--additional .shiny-options-group {
-                display:flex;
-                flex-wrap:wrap;
-                gap:10px 14px;
-            }
-            .historical-filter-row--additional .checkbox label {
-                color:var(--ink-2);
-                font-family:var(--mono);
-                font-size:11px;
-            }
-            .historical-results-head {
-                display:flex;
-                justify-content:space-between;
-                align-items:center;
-                gap:16px;
-                color:var(--ink-2);
-                font-size:11px;
-                font-weight:700;
-            }
-            .historical-results-note {
-                color:var(--ink-3);
-                font-family:var(--sans);
-                font-size:12px;
-                text-transform:none;
-                letter-spacing:0;
-            }
-            .historical-table-card {
-                overflow:auto;
-                flex:0 0 auto;
-                -webkit-overflow-scrolling:touch;
-            }
-            .historical-results-table-card {
-                height:clamp(360px, 50vh, 680px);
-                min-height:360px;
-                overscroll-behavior:contain;
-            }
-            .historical-table {
-                width:100%;
-                border-collapse:collapse;
-                min-width:1120px;
-            }
-            .historical-table th,
-            .historical-table td {
-                padding:14px 16px;
-                border-bottom:1px solid rgba(89,113,154,.18);
-                text-align:left;
-                vertical-align:middle;
-            }
-            .historical-table th {
-                font-size:11px;
-                font-weight:700;
-                color:var(--ink-2);
-                background:rgba(14,20,33,.94);
-                position:sticky;
-                top:0;
-                z-index:1;
-            }
-            .historical-table th button {
-                background:none;
-                border:none;
-                color:inherit;
-                font:inherit;
-                letter-spacing:inherit;
-                text-transform:inherit;
-                cursor:pointer;
-                padding:0;
-            }
-            .historical-table tbody tr {
-                cursor:pointer;
-                transition:background .14s ease;
-            }
-            .historical-table tbody tr:hover {
-                background:rgba(73,106,164,.12);
-            }
-            .historical-table tbody tr.is-selected {
-                background:rgba(200,168,75,.12);
-            }
-            .historical-table-player {
-                font-family:var(--serif);
-                font-size:18px;
-                color:var(--ink);
-            }
-            .historical-table-meta {
-                margin-top:4px;
-                color:var(--ink-3);
-                font-family:var(--mono);
-                font-size:11px;
-            }
-            .historical-empty {
-                padding:22px 24px;
-                color:var(--ink-3);
-                border:1px solid var(--rule);
-                background:rgba(19,27,41,.72);
-            }
-            .historical-comps-card {
-                padding:22px 24px;
-            }
-            .historical-comps-head {
-                display:flex;
-                justify-content:space-between;
-                align-items:flex-end;
-                gap:16px;
-                padding-bottom:12px;
-                border-bottom:1px solid var(--rule);
-                margin-bottom:14px;
-            }
-            .historical-comps-toggle {
-                display:flex;
-                align-items:center;
-                justify-content:flex-end;
-                min-width:220px;
-            }
-            .historical-comps-toggle .shiny-input-container {
-                width:auto;
-                margin:0;
-            }
-            .historical-comps-toggle .checkbox {
-                margin:0;
-            }
-            .historical-comps-toggle .checkbox label {
-                color:var(--ink-2);
-                font-family:var(--mono);
-                font-size:11px;
-                letter-spacing:.08em;
-                text-transform:uppercase;
-                display:flex;
-                align-items:center;
-                gap:8px;
-                margin:0;
-            }
-            .historical-comps-title {
-                color:var(--ink);
-                font-family:var(--serif);
-                font-size:30px;
-                line-height:1;
-            }
-            .historical-comps-subtitle {
-                color:var(--ink-3);
-                font-family:var(--sans);
-                font-size:13px;
-            }
-            .historical-comp-list {
-                display:grid;
-                grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));
-                gap:12px;
-            }
-            .historical-comp-card {
-                border:1px solid var(--rule);
-                background:rgba(16,23,37,.8);
-                padding:14px;
-                cursor:pointer;
-                transition:border-color .14s ease, transform .14s ease;
-            }
-            .historical-comp-card:hover {
-                border-color:var(--ink-2);
-                transform:translateY(-1px);
-            }
-            .historical-comp-rank {
-                color:var(--ink-3);
-                font-family:var(--mono);
-                font-size:11px;
-                margin-bottom:8px;
-            }
-            .historical-comp-name {
-                color:var(--ink);
-                font-family:var(--serif);
-                font-size:24px;
-                line-height:1.05;
-            }
-            .historical-comp-meta {
-                display:flex;
-                flex-wrap:wrap;
-                gap:8px;
-                margin-top:8px;
-                color:var(--ink-3);
-                font-family:var(--sans);
-                font-size:13px;
-            }
-            .historical-comp-distance {
-                margin-top:14px;
-                color:var(--ink-2);
-                font-family:var(--mono);
-                font-size:11px;
-                text-transform:uppercase;
-                letter-spacing:.08em;
-            }
-            .historical-profile-modal {
-                display:grid;
-                gap:18px;
-            }
-            .historical-profile-hero {
-                border:1px solid var(--rule);
-                background:rgba(18,26,40,.72);
-                padding:20px 22px;
-            }
-            .historical-profile-badges {
-                display:flex;
-                flex-wrap:wrap;
-                gap:8px;
-                margin-top:12px;
-            }
-            .historical-profile-grid {
-                display:grid;
-                grid-template-columns:minmax(270px, .84fr) minmax(360px, 1fr) minmax(280px, .82fr);
-                gap:20px;
-                align-items:start;
-                padding:6px 2px 8px;
-                max-height:min(82vh, 920px);
-                min-height:0;
-                overflow:hidden;
-            }
-            .historical-profile-col {
-                min-width:0;
-                min-height:0;
-                display:grid;
-                gap:18px;
-                align-content:start;
-                max-height:min(82vh, 920px);
-                overflow-y:auto;
-                padding-right:8px;
-            }
-            .historical-profile-col::-webkit-scrollbar {
-                width:8px;
-            }
-            .historical-profile-col::-webkit-scrollbar-thumb {
-                background:rgba(96,124,174,.42);
-                border-radius:999px;
-            }
-            .historical-profile-col--stats {
-                padding-right:14px;
-            }
-            .historical-profile-bio-grid {
-                grid-template-columns:repeat(4, minmax(0, 1fr));
-                row-gap:14px;
-                column-gap:14px;
-            }
-            .historical-profile-comps {
-                min-height:0;
-                padding:16px 16px 18px;
-            }
-            .historical-profile-comps > .shiny-bound-output {
-                display:block;
-                min-height:0;
-            }
-            .historical-profile-comps > .shiny-bound-output:empty {
-                display:none;
-            }
-            .historical-profile-comps:has(> .shiny-bound-output:not(:empty)) > .historical-comp-list--initial {
-                display:none;
-            }
-            .historical-profile-comps .historical-comp-list {
-                grid-template-columns:1fr;
-                gap:12px;
-            }
-            .historical-profile-comps .historical-comp-card {
-                padding:14px 14px 15px;
-            }
-            .historical-profile-comps .historical-comp-name {
-                font-size:21px;
-                margin-bottom:2px;
-            }
-            .historical-profile-comps-head {
-                display:flex;
-                justify-content:space-between;
-                align-items:flex-start;
-                gap:12px;
-                margin-bottom:14px;
-            }
-            .historical-profile-comps-controls .shiny-input-container {
-                width:auto;
-                margin:0;
-            }
-            .historical-profile-comps-controls .checkbox {
-                margin:0;
-            }
-            .historical-profile-comps-controls .checkbox label {
-                color:var(--ink-2);
-                font-family:var(--mono);
-                font-size:11px;
-                letter-spacing:.08em;
-                text-transform:uppercase;
-                display:flex;
-                align-items:flex-start;
-                gap:8px;
-                margin:0;
-                line-height:1.35;
-            }
-            .historical-profile-section {
-                padding:16px 18px;
-            }
-            .historical-profile-section .compare-stat-row {
-                padding:12px 0;
-            }
-            .historical-profile-section .compare-section-title {
-                margin-bottom:10px;
-            }
-            .historical-profile-grade-list {
-                display:grid;
-                gap:10px;
-            }
-            .historical-profile-grade-row {
-                display:flex;
-                justify-content:space-between;
-                align-items:center;
-                gap:12px;
-                padding:10px 0;
-                border-bottom:1px solid rgba(60,79,112,.32);
-            }
-            .historical-profile-grade-row:last-child {
-                border-bottom:none;
-            }
-            .historical-profile-grade-label {
-                color:var(--ink-2);
-                font-family:var(--sans);
-                letter-spacing:.08em;
-                text-transform:uppercase;
-                font-size:11px;
-                font-weight:700;
-            }
-            .historical-profile-grade-value {
-                color:var(--ink);
-                font-family:var(--mono);
-                font-size:18px;
-            }
-            @media (max-width: 1180px) {
-                .triton-filter-row,
-                .triton-filter-row--second {
-                    grid-template-columns:repeat(2, minmax(0, 1fr));
-                }
-            }
-            @media (max-width: 760px) {
-                .triton-shell {
-                    padding:18px 16px 24px;
-                }
-                .triton-title {
-                    font-size:32px;
-                }
-                .triton-filter-row,
-                .triton-filter-row--second {
-                    grid-template-columns:minmax(0, 1fr);
-                }
-                .triton-results-head {
-                    flex-direction:column;
-                    align-items:flex-start;
-                }
-            }
-
-            @media (max-width: 1180px) {
-                .historical-filter-field,
-                .historical-filter-field--slider,
-                .historical-filter-field--sm {
-                    grid-column:span 6;
-                }
-            }
-            @media (max-width: 760px) {
-                .historical-shell {
-                    padding:18px 16px 24px;
-                }
-                .historical-title {
-                    font-size:34px;
-                }
-                .historical-results-head,
-                .historical-comps-head {
-                    flex-direction:column;
-                    align-items:flex-start;
-                }
-                .historical-comps-toggle {
-                    min-width:0;
-                    justify-content:flex-start;
-                }
-                .historical-filter-field,
-                .historical-filter-field--slider,
-                .historical-filter-field--sm {
-                    grid-column:span 12;
-                }
-                .historical-profile-grid {
-                    grid-template-columns:1fr;
-                }
-                .historical-profile-bio-grid {
-                    grid-template-columns:repeat(2, minmax(0, 1fr));
-                }
-            }
         """),
+        ui.include_css(str(HERE / "pages" / "division_i" / "styles.css"), method="inline"),
+        ui.include_css(str(HERE / "pages" / "triton_zone" / "styles.css"), method="inline"),
+        ui.include_css(str(HERE / "pages" / "historical_players" / "styles.css"), method="inline"),
         ui.tags.script("""
             var scatterConfigs = {
                 d1_scatter: { inputId: 'd1_plot_click' },
@@ -7132,15 +4592,45 @@ app_ui = ui.page_fluid(
                 document.body.dataset.codexGlobalScatterBound = '1';
             }
 
+            function closeTabMenus(except = null) {
+                document.querySelectorAll('#tab-switcher details[open]').forEach(function(menu) {
+                    if (menu !== except) menu.open = false;
+                });
+            }
+
+            document.addEventListener('toggle', function(ev) {
+                if (ev.target.matches('#tab-switcher details[open]')) closeTabMenus(ev.target);
+            }, true);
+            document.addEventListener('click', function(ev) {
+                if (!ev.target.closest('#tab-switcher .tab-menu')) closeTabMenus();
+            });
+            document.addEventListener('keydown', function(ev) {
+                if (ev.key !== 'Escape') return;
+                var menu = document.querySelector('#tab-switcher details[open]');
+                if (!menu) return;
+                if (menu.contains(document.activeElement)) menu.querySelector('summary').focus();
+                closeTabMenus();
+            });
+
             function switchTab(tab) {
+                var button = document.getElementById('btn-'+tab);
+                var menu = button.closest('details');
+                if (menu) menu.querySelector('summary').focus();
+                closeTabMenus();
                 document.querySelectorAll('.tab-panel').forEach(function(p) {
                     p.classList.remove('active');
                 });
-                document.querySelectorAll('.tab-btn').forEach(function(b) {
-                    b.classList.remove('active-d1','active-d2','active-d3','active-info','active-wl','active-ucsd','active-hist','active-sim-beta','active-triton');
-                });
+                var previous = document.querySelector('#tab-switcher [aria-current="page"]');
+                if (previous) {
+                    previous.classList.remove('active-' + previous.id.slice(4));
+                    previous.removeAttribute('aria-current');
+                }
                 document.getElementById(tab+'-tab').classList.add('active');
-                document.getElementById('btn-'+tab).classList.add('active-'+tab);
+                document.querySelectorAll('.dashboard-source-date').forEach(function(status) {
+                    status.hidden = status.dataset.tab !== tab;
+                });
+                button.classList.add('active-'+tab);
+                button.setAttribute('aria-current', 'page');
                 if (window.Shiny && window.Shiny.setInputValue) {
                     window.Shiny.setInputValue('active_tab', tab, {priority: 'event'});
                     if (tab === 'sim-beta' && window.ucsdSyncTritonTracker) {
@@ -7158,7 +4648,7 @@ app_ui = ui.page_fluid(
                         var panel = document.getElementById(tab+'-tab');
                         if (!panel) return;
                         panel.querySelectorAll('.js-plotly-plot').forEach(function(el) {
-                            if (window.Plotly) Plotly.Plots.resize(el);
+                            if (window.Plotly && el.getClientRects().length) Plotly.Plots.resize(el);
                         });
                     });
                 });
@@ -7209,7 +4699,7 @@ app_ui = ui.page_fluid(
                     document.body.dataset.ucsdWatchlistRestored = '1';
                     var ids = [];
                     try {{
-                        var raw = localStorage.getItem(KEY);
+                        var raw = sessionStorage.getItem(KEY);
                         if (raw) {{
                             var parsed = JSON.parse(raw);
                             if (Array.isArray(parsed)) {{
@@ -7245,10 +4735,10 @@ app_ui = ui.page_fluid(
         ui.tags.script(f"""
             (function() {{
                 var KEY = {json.dumps(TRITON_TRACKER_STORAGE_KEY)};
-                function readIds() {{
+                function readIds(key = KEY) {{
                     var ids = [];
                     try {{
-                        var raw = localStorage.getItem(KEY);
+                        var raw = sessionStorage.getItem(key);
                         if (raw) {{
                             var parsed = JSON.parse(raw);
                             if (Array.isArray(parsed)) {{
@@ -7260,22 +4750,24 @@ app_ui = ui.page_fluid(
                 }}
                 function writeIds(ids) {{
                     try {{
-                        localStorage.setItem(KEY, JSON.stringify(ids));
+                        sessionStorage.setItem(KEY, JSON.stringify(ids));
                     }} catch (err) {{}}
                 }}
                 var lastSentIds = null;
                 function syncTritonTracker(force) {{
                     if (!window.Shiny || !window.Shiny.setInputValue || !document.body) return;
+                    var app = window.Shiny.shinyapp;
+                    if (!app || (typeof app.isConnected === 'function' && !app.isConnected())) return;
                     var ids = readIds();
                     var signature = JSON.stringify(ids);
                     if (!force && document.body.dataset.ucsdTritonTrackerRestored === '1' && signature === lastSentIds) return;
-                    document.body.dataset.ucsdTritonTrackerRestored = '1';
-                    lastSentIds = signature;
                     window.Shiny.setInputValue(
                         'triton_tracker_restore',
                         {{ids: ids, nonce: Date.now()}},
                         {{priority: 'event'}}
                     );
+                    document.body.dataset.ucsdTritonTrackerRestored = '1';
+                    lastSentIds = signature;
                 }}
                 window.ucsdSyncTritonTracker = syncTritonTracker;
                 window.ucsdToggleTritonTracker = function(id, button) {{
@@ -7291,7 +4783,7 @@ app_ui = ui.page_fluid(
                     writeIds(ids);
                     if (button) {{
                         button.classList.toggle('is-tracked', isTracked);
-                        button.textContent = isTracked ? 'Remove from Triton Tracker' : 'Add to Triton Tracker';
+                        button.textContent = isTracked ? 'Remove from Player Tracker' : 'Add to Player Tracker';
                     }}
                     if (window.Shiny && window.Shiny.setInputValue) {{
                         syncTritonTracker(true);
@@ -7322,7 +4814,7 @@ app_ui = ui.page_fluid(
 
         ui.div({"id": "masthead"},
             ui.div({"class": "mast-left"},
-                   ui.div(ui.HTML('NCAA Men\'s Basketball <span class="dot"></span> 2025–26'),
+                   ui.div("NCAA Men's Basketball ", ui.span(class_="dot"), f" {D1_SEASON_LABEL}",
                           class_="kicker"),
                    ui.div(ui.HTML("Player <em>Dashboard</em>"), class_="atlas-title")),
             ui.div({"class": "mast-meta"},
@@ -7331,51 +4823,46 @@ app_ui = ui.page_fluid(
                    ui.div(ui.div(str(d1_df["team"].nunique()),  class_="mast-stat-num"),
                           ui.div("D-I Teams",                  class_="mast-stat-lbl"), class_="mast-stat"),
                    ui.div(ui.div(str(D2_TOTAL),                class_="mast-stat-num"),
-                          ui.div("D-II Players",               class_="mast-stat-lbl"), class_="mast-stat"),
+                          ui.div("D-II Players · 25–26",               class_="mast-stat-lbl"), class_="mast-stat"),
                    ui.div(ui.div(str(d2_df["team"].nunique()),  class_="mast-stat-num"),
                           ui.div("D-II Teams",                 class_="mast-stat-lbl"), class_="mast-stat"),
                    ui.div(ui.div(str(D3_TOTAL),                class_="mast-stat-num"),
-                          ui.div("D-III Players",              class_="mast-stat-lbl"), class_="mast-stat"),
+                          ui.div("D-III Players · 25–26",              class_="mast-stat-lbl"), class_="mast-stat"),
                    ui.div(ui.div(str(d3_df["team"].nunique()),  class_="mast-stat-num"),
                           ui.div("D-III Teams",                class_="mast-stat-lbl"), class_="mast-stat")),
         ),
 
-        ui.div({"id": "tab-switcher"},
-               ui.tags.button("Division I",   id="btn-d1", class_="tab-btn active-d1",
-                              onclick="switchTab('d1')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("Division II",  id="btn-d2", class_="tab-btn",
-                              onclick="switchTab('d2')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("Division III", id="btn-d3", class_="tab-btn",
-                              onclick="switchTab('d3')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("Triton Tracker", id="btn-sim-beta", class_="tab-btn",
-                              onclick="switchTab('sim-beta')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("Triton Zone", id="btn-triton", class_="tab-btn",
-                              onclick="switchTab('triton')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("Historical Players (beta)", id="btn-hist", class_="tab-btn",
-                              onclick="switchTab('hist')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("Archetype Guide", id="btn-info", class_="tab-btn",
-                              onclick="switchTab('info')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button(
-                   ui.HTML('Watchlist <span id="wl-badge" class="wl-badge" style="display:none">0</span>'),
-                   id="btn-wl", class_="tab-btn",
-                   onclick="switchTab('wl')"),
-               ui.div({"class": "tab-sep"}),
-               ui.tags.button("UCSD 2026-27 (beta)", id="btn-ucsd", class_="tab-btn",
-                              onclick="switchTab('ucsd')")),
+        ui.tags.nav(
+            dashboard_tab("ratings", "Ratings", selected=True),
+            dashboard_tab("d1", "Division I"),
+            dashboard_menu("Player Tracker", dashboard_tab("hist", "Historical Players"),
+                           primary=dashboard_tab("sim-beta", "Player Tracker")),
+            dashboard_tab("triton", "Player Mold"),
+            dashboard_tab("info", "Archetype Guide"),
+                dashboard_tab("wl", ui.HTML('Watchlist <span id="wl-badge" class="wl-badge" style="display:none">0</span>')),
+            dashboard_menu("Archive", dashboard_tab("d2", "Division II (2025–26)"), dashboard_tab("d3", "Division III (2025–26)")),
+            id="tab-switcher", aria_label="Dashboard pages",
+        ),
+
+        ui.div(
+            {"id": "dashboard-source-dates", "aria-live": "polite"},
+            *(
+                ui.div(
+                    {"class": "dashboard-source-date", "data-tab": tab,
+                     **({"hidden": ""} if tab != "ratings" else {})},
+                    *labels,
+                )
+                for tab, labels in dashboard_source_dates(
+                    D1.get("retrieved_at"), resolve_current_d2_schema_path().name, D1_CURRENT_SEASON,
+                ).items()
+            ),
+        ),
 
         ui.div({"id": "tab-content"},
 
-            ui.div({"id": "d1-tab", "class": "tab-panel active"},
-                   ui.div({"class": "body-grid"},
-                          make_sidebar("d1", d1_df, d1_conferences),
-                          make_plot_area("d1"))),
+            ratings_tab_ui(selected=True),
+
+            make_division_i_tab(make_sidebar("d1", d1_df, d1_conferences), make_plot_area("d1")),
 
             ui.div({"id": "d2-tab", "class": "tab-panel"},
                    ui.div({"class": "body-grid"},
@@ -7389,9 +4876,10 @@ app_ui = ui.page_fluid(
 
             make_similarity_beta_tab(),
 
-            make_triton_tab(),
+            make_triton_tab(d1_df),
 
-            make_historical_beta_tab(),
+
+            make_historical_beta_tab(HISTORICAL_PLAYER_INDEX),
 
             ui.div({"id": "info-tab", "class": "tab-panel"},
                    make_explainer_page()),
@@ -7400,6 +4888,7 @@ app_ui = ui.page_fluid(
                    ui.div({"class": "wl-shell"},
                           ui.div({"class": "wl-header"},
                                  ui.div("Watchlist", class_="wl-title"),
+                                 ui.span("Saved only in this tab. Closing it clears your list."),
                                  ui.output_text("wl_count")),
                           ui.div(
                               {"class": "wl-radar-wrap"},
@@ -7416,17 +4905,39 @@ app_ui = ui.page_fluid(
                           ),
                           ui.output_ui("watchlist_ui"))),
 
-            ui.output_ui("ucsd_tab_ui"),
         ),
 
-        ui.div({"id": "site-footer"}, "Developed at UC San Diego · © 2026"),
+        ui.div({"id": "site-footer"}, "Adrian Kong · College Basketball Analytics"),
     ),
 
     ui.output_ui("d1_modal_trigger"),
     ui.output_ui("d2_modal_trigger"),
     ui.output_ui("d3_modal_trigger"),
-    ui.output_ui("watchlist_lineup_data"),
-    ui.output_ui("watchlist_lineup_sync"),
+    ui.tags.script("""
+        // Restore only this tab's custom targets and weights after Shiny connects.
+        window.jQuery(document).one("shiny:connected", function () {
+            const key = "player_dashboard_mold_v1";
+            const selector = "#triton-tab input[id^='triton_target_'], #triton-tab input[id^='triton_weight_']";
+            try {
+                const saved = JSON.parse(sessionStorage.getItem(key) || "{}");
+                document.querySelectorAll(selector).forEach(function (field) {
+                    const slider = window.jQuery(field).data("ionRangeSlider");
+                    const value = saved[field.id];
+                    if (!Number.isFinite(value)) return;
+                    if (slider) slider.update({from: value});
+                    else field.value = value;
+                    window.jQuery(field).trigger("change");
+                });
+                window.jQuery(document).on("change.mold", selector, function () {
+                    const value = this.valueAsNumber || Number(this.value);
+                    if (this.value !== "" && Number.isFinite(value)) {
+                        saved[this.id] = value;
+                        sessionStorage.setItem(key, JSON.stringify(saved));
+                    }
+                });
+            } catch (_) {}
+        });
+    """),
     ui.output_ui("watchlist_persist"),
     ui.output_ui("triton_tracker_persist"),
 )
@@ -7445,15 +4956,21 @@ def server(input, output, session):
     d3_sel    = reactive.Value(None)
     d3_dim    = reactive.Value(set())
     watchlist = reactive.Value(set())
+    modal_req = reactive.Value(None)
+    ratings_tab_server(
+        input, session, watchlist=watchlist, roster=d1_df, team_key=normalize_team_lookup_key,
+        open_profile=lambda player_id: modal_req.set((player_id, object())),
+    )
     # Flipped once the browser has handed back its stored watchlist, so the
     # empty starting set is never written over what was already saved.
     watchlist_restored = reactive.Value(False)
+    watchlist_unavailable = reactive.Value(set())
     triton_tracker_ids = reactive.Value(set())
     triton_tracker_restored = reactive.Value(False)
+    triton_tracker_unavailable = reactive.Value(set())
     triton_tracker_visible_state = reactive.Value(False)
     radar_selected = reactive.Value([])
     radar_stat_selected = reactive.Value(DEFAULT_RADAR_STAT_KEYS)
-    modal_req = reactive.Value(None)
     modal_player = reactive.Value(None)
     modal_similarity_metric = reactive.Value("mahalanobis")
     modal_similarity_view = reactive.Value("current")
@@ -7524,9 +5041,6 @@ def server(input, output, session):
         positions = [str(value).strip() for value in list(input.hist_pos() or []) if str(value).strip()]
         if positions:
             d = d[d["pos"].isin(positions)]
-        archetypes = [str(value).strip() for value in list(input.hist_archetype() or []) if str(value).strip()]
-        if archetypes:
-            d = d[d["archetype"].isin(archetypes)]
         lo, hi = safe_range_input(input.hist_height(), HISTORICAL_PLAYER_INDEX, "height_inches", 1)
         d = d[d["height_inches"].between(lo, hi, inclusive="both")]
         mpg_min = pd.to_numeric(pd.Series([input.hist_mpg_min()]), errors="coerce").iloc[0]
@@ -7577,10 +5091,8 @@ def server(input, output, session):
 
     def d1_home_view_active():
         q = (input.d1_q() or "").strip()
-        qual_mode = input.d1_qualification_filter() or "none"
         transfer_tags = list(input.d1_transfer_tags() or [])
         recruiting_tag = input.d1_recruiting_tag() or "none"
-        archetypes = list(input.d1_archetypes() or [])
         archetypes_v2 = list(input.d1_archetypes_v2() or [])
         positions = list(input.d1_positions() or [])
         classes = list(input.d1_classes() or [])
@@ -7589,10 +5101,8 @@ def server(input, output, session):
 
         if any([
             q,
-            qual_mode != "none",
             transfer_tags,
             recruiting_tag != "none",
-            archetypes,
             archetypes_v2,
             positions,
             classes,
@@ -7648,16 +5158,13 @@ def server(input, output, session):
             tuple(safe_range_input(input.d1_eligibility(), d1_df, "eligibility", 1)) == (
                 *default_slider_range(d1_df, "eligibility", 1),
             ),
-            float(input.d1_score_min() or 0) == 0.0,
             float(input.d1_score_v2_min() or 0) == 0.0,
         ])
 
     def d1_filters_are_default():
         q = (input.d1_q() or "").strip()
-        qual_mode = input.d1_qualification_filter() or "none"
         transfer_tags = list(input.d1_transfer_tags() or [])
         recruiting_tag = input.d1_recruiting_tag() or "none"
-        archetypes = list(input.d1_archetypes() or [])
         archetypes_v2 = list(input.d1_archetypes_v2() or [])
         positions = list(input.d1_positions() or [])
         classes = list(input.d1_classes() or [])
@@ -7666,10 +5173,8 @@ def server(input, output, session):
 
         if any([
             q,
-            qual_mode != "none",
             transfer_tags,
             recruiting_tag != "none",
-            archetypes,
             archetypes_v2,
             positions,
             classes,
@@ -7723,7 +5228,6 @@ def server(input, output, session):
             tuple(safe_range_input(input.d1_eligibility(), d1_df, "eligibility", 1)) == (
                 *default_slider_range(d1_df, "eligibility", 1),
             ),
-            float(input.d1_score_min() or 0) == 0.0,
             float(input.d1_score_v2_min() or 0) == 0.0,
         ])
 
@@ -7782,10 +5286,16 @@ def server(input, output, session):
     @reactive.event(input.watchlist_restore)
     def _restore_watchlist():
         payload = input.watchlist_restore() or {}
-        stored = payload.get("ids") or [] if isinstance(payload, dict) else []
-        # Rosters change between data refreshes; drop ids that no longer
-        # resolve to a player rather than carrying dead cards forward.
+        stored = payload.get("ids") if isinstance(payload, dict) else None
+        if not isinstance(stored, (list, tuple)):
+            stored = []
+        stored = {pid for pid in stored if isinstance(pid, str)}
         restored = {pid for pid, *_ in watchlist_rows(stored)}
+        restored.update(pid for pid in stored if ratings_watchlist_player(pid))
+        # Keep Division I saves that can reappear in a later snapshot.
+        watchlist_unavailable.set({
+            pid for pid in stored - restored if re.fullmatch(r"d1p(?:torvik-)?\d+", pid)
+        })
         watchlist.set(restored)
         sync_radar_selection(restored)
         watchlist_restored.set(True)
@@ -7795,26 +5305,26 @@ def server(input, output, session):
     def watchlist_persist():
         if not watchlist_restored.get():
             return None
-        ids_json = json.dumps(sorted(watchlist.get())).replace("</", "<\\/")
+        ids_json = json.dumps(sorted(watchlist.get() | watchlist_unavailable.get())).replace("</", "<\\/")
         return ui.tags.script(f"""
         (function() {{
           try {{
-            localStorage.setItem({json.dumps(WATCHLIST_STORAGE_KEY)}, JSON.stringify({ids_json}));
+            sessionStorage.setItem({json.dumps(WATCHLIST_STORAGE_KEY)}, JSON.stringify({ids_json}));
           }} catch (err) {{}}
         }})();
         """)
 
-    # ── Triton Tracker restore from browser storage ──────────────────────
+    # ── Player Tracker restore from browser storage ──────────────────────
     @reactive.effect
     @reactive.event(input.triton_tracker_restore)
     def _restore_triton_tracker():
         payload = input.triton_tracker_restore() or {}
         stored = payload.get("ids") or [] if isinstance(payload, dict) else []
-        restored = {
-            str(row_id).strip()
-            for row_id in stored
-            if historical_row_by_id(str(row_id).strip()) is not None
-        }
+        if not isinstance(stored, (list, tuple)):
+            stored = []
+        ids = {row_id.strip() for row_id in stored if isinstance(row_id, str) and row_id.strip()}
+        restored = {row_id for row_id in ids if historical_row_by_id(row_id) is not None}
+        triton_tracker_unavailable.set(ids - restored)
         triton_tracker_ids.set(restored)
         triton_tracker_restored.set(True)
 
@@ -7823,11 +5333,11 @@ def server(input, output, session):
     def triton_tracker_persist():
         if not triton_tracker_restored.get():
             return None
-        ids_json = json.dumps(sorted(triton_tracker_ids.get())).replace("</", "<\\/")
+        ids_json = json.dumps(sorted(triton_tracker_ids.get() | triton_tracker_unavailable.get())).replace("</", "<\\/")
         return ui.tags.script(f"""
         (function() {{
           try {{
-            localStorage.setItem({json.dumps(TRITON_TRACKER_STORAGE_KEY)}, JSON.stringify({ids_json}));
+            sessionStorage.setItem({json.dumps(TRITON_TRACKER_STORAGE_KEY)}, JSON.stringify({ids_json}));
           }} catch (err) {{}}
         }})();
         """)
@@ -7874,16 +5384,28 @@ def server(input, output, session):
         return make_triton_tracker_content(triton_tracker_ids.get())
 
     # ── Watchlist toggle ──────────────────────────────────────────────────
-    @reactive.effect
-    @reactive.event(input.toggle_watchlist)
-    def _toggle_watchlist():
-        pid  = input.toggle_watchlist()
+    def toggle_watchlist_player(pid):
         curr = set(watchlist.get())
         curr.discard(pid) if pid in curr else curr.add(pid)
         watchlist.set(curr)
         sync_radar_selection(curr)
+
+    @reactive.effect
+    @reactive.event(input.toggle_watchlist)
+    def _toggle_watchlist():
+        pid = input.toggle_watchlist()
+        if not watchlist_rows([pid]):
+            return
+        toggle_watchlist_player(pid)
         import random
         modal_req.set((pid, random.random()))
+
+    @reactive.effect
+    @reactive.event(input.ratings_watchlist_toggle)
+    def _toggle_ratings_watchlist():
+        pid = input.ratings_watchlist_toggle()
+        if ratings_watchlist_player(pid) or watchlist_rows([pid]):
+            toggle_watchlist_player(pid)
 
     # ── Legend dim (shared toggle_dim input across all three tabs) ────────
     @reactive.effect
@@ -8029,7 +5551,7 @@ def server(input, output, session):
                 "subtitle": " \u00b7 ".join([bit for bit in subtitle_bits if bit]),
             })
             next_name = str(payload.get("next_name", "")).strip()
-            if next_name and str(payload.get("historical_pool", "")).strip() == "big_west_next_year":
+            if next_name and payload.get("historical_pool", "all") != "all":
                 next_subtitle_bits = [
                     str(payload.get("next_team", "")).strip(),
                     str(payload.get("next_season", "") or "").strip(),
@@ -8094,10 +5616,6 @@ def server(input, output, session):
     def _d1_clear_pos():
         ui.update_checkbox_group("d1_positions", selected=[])
 
-    @reactive.effect
-    @reactive.event(input.d1_clear_arch)
-    def _d1_clear_arch():
-        ui.update_checkbox_group("d1_archetypes", selected=[])
 
     @reactive.effect
     @reactive.event(input.d1_clear_arch_v2)
@@ -8159,8 +5677,6 @@ def server(input, output, session):
     @reactive.calc
     def d1_filtered():
         d = d1_df.copy()
-        qual_mode = input.d1_qualification_filter()
-        d = apply_qualification_filter(d, qual_mode)
         if bool(input.d1_exclude_low_sample()):
             d = d[~d["low_sample_size"].fillna(False)]
         if bool(input.d1_exclude_unstable_archetypes()):
@@ -8169,9 +5685,6 @@ def server(input, output, session):
         if q: d = d[d["name"].str.lower().str.contains(q, na=False)]
         d = apply_tag_filters(d, list(input.d1_transfer_tags() or []))
         d = apply_single_tag_filter(d, input.d1_recruiting_tag())
-        archs = list(input.d1_archetypes() or [])
-        if archs: d = d[d["primary_archetype"].isin(archs)]
-        d = apply_archetype_score_filter(d, qual_mode, input.d1_score_min())
         archs_v2 = list(input.d1_archetypes_v2() or [])
         if archs_v2: d = d[d["archetype_v2_primary_code"].isin(archs_v2)]
         d = apply_archetype_v2_score_filter(d, input.d1_score_v2_min())
@@ -8261,14 +5774,17 @@ def server(input, output, session):
     @output
     @render.text
     def d1_trace_map():
+        req(input.active_tab() == "d1")
         return json.dumps(build_trace_id_map(d1_plot_df(), d1_sel.get(), d1_dim.get()))
 
     @render_widget
     def d1_scatter():
+        req(input.active_tab() == "d1")
         return d1_fig
 
     @reactive.effect
     def _d1_sync():
+        req(input.active_tab() == "d1")
         sync_scatter(d1_fig, d1_plot_df(), d1_sel.get(), d1_dim.get(), _d1_clicked)
 
     def _d1_clicked(trace, points, selector):
@@ -8293,10 +5809,6 @@ def server(input, output, session):
     def _d2_clear_pos():
         ui.update_checkbox_group("d2_positions", selected=[])
 
-    @reactive.effect
-    @reactive.event(input.d2_clear_arch)
-    def _d2_clear_arch():
-        ui.update_checkbox_group("d2_archetypes", selected=[])
 
     @reactive.effect
     @reactive.event(input.d2_clear_cls)
@@ -8353,13 +5865,8 @@ def server(input, output, session):
     @reactive.calc
     def d2_filtered():
         d = d2_df.copy()
-        qual_mode = input.d2_qualification_filter()
-        d = apply_qualification_filter(d, qual_mode)
         q = (input.d2_q() or "").strip().lower()
         if q: d = d[d["name"].str.lower().str.contains(q, na=False)]
-        archs = list(input.d2_archetypes() or [])
-        if archs: d = d[d["primary_archetype"].isin(archs)]
-        d = apply_archetype_score_filter(d, qual_mode, input.d2_score_min())
         ps = list(input.d2_positions() or [])
         if ps: d = d[d["pos"].isin(ps)]
         cs = list(input.d2_classes() or [])
@@ -8419,14 +5926,17 @@ def server(input, output, session):
     @output
     @render.text
     def d2_trace_map():
+        req(input.active_tab() == "d2")
         return json.dumps(build_trace_id_map(d2_plot_df(), d2_sel.get(), d2_dim.get()))
 
     @render_widget
     def d2_scatter():
+        req(input.active_tab() == "d2")
         return d2_fig
 
     @reactive.effect
     def _d2_sync():
+        req(input.active_tab() == "d2")
         sync_scatter(d2_fig, d2_plot_df(), d2_sel.get(), d2_dim.get(), _d2_clicked)
 
     def _d2_clicked(trace, points, selector):
@@ -8451,10 +5961,6 @@ def server(input, output, session):
     def _d3_clear_pos():
         ui.update_checkbox_group("d3_positions", selected=[])
 
-    @reactive.effect
-    @reactive.event(input.d3_clear_arch)
-    def _d3_clear_arch():
-        ui.update_checkbox_group("d3_archetypes", selected=[])
 
     @reactive.effect
     @reactive.event(input.d3_clear_cls)
@@ -8511,13 +6017,8 @@ def server(input, output, session):
     @reactive.calc
     def d3_filtered():
         d = d3_df.copy()
-        qual_mode = input.d3_qualification_filter()
-        d = apply_qualification_filter(d, qual_mode)
         q = (input.d3_q() or "").strip().lower()
         if q: d = d[d["name"].str.lower().str.contains(q, na=False)]
-        archs = list(input.d3_archetypes() or [])
-        if archs: d = d[d["primary_archetype"].isin(archs)]
-        d = apply_archetype_score_filter(d, qual_mode, input.d3_score_min())
         ps = list(input.d3_positions() or [])
         if ps: d = d[d["pos"].isin(ps)]
         cs = list(input.d3_classes() or [])
@@ -8577,26 +6078,18 @@ def server(input, output, session):
     @output
     @render.text
     def d3_trace_map():
+        req(input.active_tab() == "d3")
         return json.dumps(build_trace_id_map(d3_plot_df(), d3_sel.get(), d3_dim.get()))
 
     @render_widget
     def d3_scatter():
+        req(input.active_tab() == "d3")
         return d3_fig
 
     @reactive.effect
     def _d3_sync():
+        req(input.active_tab() == "d3")
         sync_scatter(d3_fig, d3_plot_df(), d3_sel.get(), d3_dim.get(), _d3_clicked)
-
-    @reactive.effect
-    @reactive.event(input.active_tab)
-    def _refresh_active_tab():
-        tab = input.active_tab() or "d2"
-        if tab == "d1":
-            sync_scatter(d1_fig, d1_plot_df(), d1_sel.get(), d1_dim.get(), _d1_clicked)
-        elif tab == "d3":
-            sync_scatter(d3_fig, d3_plot_df(), d3_sel.get(), d3_dim.get(), _d3_clicked)
-        elif tab == "d2":
-            sync_scatter(d2_fig, d2_plot_df(), d2_sel.get(), d2_dim.get(), _d2_clicked)
 
     def _d3_clicked(trace, points, selector):
         if not points or not points.point_inds: return
@@ -8621,7 +6114,6 @@ def server(input, output, session):
             "conf",
             "team",
             "pos",
-            "archetype",
             "mins_per_game",
             "pts_per_game",
             "ast_per_game",
@@ -8636,7 +6128,7 @@ def server(input, output, session):
             hist_sort_col.set(col)
             hist_sort_dir.set("asc" if col == "player_name" else "desc")
 
-    # ── Triton WAR tracker ────────────────────────────────────────────────
+    # ── Fit Score tracker ────────────────────────────────────────────────
     triton_sort_col = reactive.Value("triton_war")
     triton_sort_dir = reactive.Value("desc")
     triton_selected = reactive.Value(None)
@@ -8674,7 +6166,7 @@ def server(input, output, session):
             for metric in TRITON_ZONE_METRICS
         }
         # Every weight dragged to zero would make the score undefined, so fall
-        # back to the staff's defaults rather than showing an empty board.
+        # back to the default weights rather than showing an empty board.
         if sum(weights.values()) <= 0:
             return dict(TRITON_DEFAULT_WEIGHTS)
         return weights
@@ -8682,7 +6174,8 @@ def server(input, output, session):
     @reactive.calc
     def triton_scored():
         frame = compute_triton_frame(
-            d1_df, targets=triton_targets(), weights=triton_weights()
+            d1_df, targets=triton_targets(), weights=triton_weights(),
+            spreads=TRITON_METRIC_SPREADS
         )
         special = compute_triton_special(d1_df, special_targets=triton_special_targets())
         keep = [
@@ -8726,6 +6219,8 @@ def server(input, output, session):
         if np.isfinite(min_checks) and min_checks > 0:
             df = df[df["triton_checks_passed"] >= int(min_checks)]
 
+        # 5-in-5: "all" applies no filter at all, so the board is unchanged.
+
         archetype = str(input.triton_archetype() or "all")
         if archetype == "zone":
             df = df[df["triton_zone"]]
@@ -8741,7 +6236,7 @@ def server(input, output, session):
         df = triton_filtered().copy()
         if df.empty:
             return df
-        # Rank is always the Triton WAR order, so re-sorting the board by a
+        # Rank is always the Fit Score order, so re-sorting the board by a
         # column does not renumber the board itself.
         df = df.sort_values("triton_war", ascending=False, kind="mergesort")
         df["triton_rank"] = np.arange(1, len(df) + 1)
@@ -8853,8 +6348,8 @@ def server(input, output, session):
         head.append(sort_header("Conference", "confName"))
         head.append(sort_header("Ht", "heightIn"))
         head.append(sort_header("MPG", "mpg"))
-        head.append(sort_header("Triton Zone", "triton_war", "triton-col-war"))
-        head.append(sort_header("Zone", "triton_checks_passed"))
+        head.append(sort_header("Fit Score", "triton_war", "triton-col-war"))
+        head.append(sort_header("Targets Met", "triton_checks_passed"))
         head.extend(
             sort_header(metric["label"], f"triton_val_{metric['key']}")
             for metric in TRITON_ZONE_METRICS
@@ -8873,6 +6368,8 @@ def server(input, output, session):
             arch_key: html.escape(archetype["label"])
             for arch_key, archetype in TRITON_SPECIAL_ARCHETYPES.items()
         }
+        # Eligibility badges appear only while the 5-in-5 filter is in use, so
+        # "All players" renders exactly the board it did before the filter.
 
         # The board can run to hundreds of rows and the public site executes
         # this in Pyodide, where building a Shiny tag object per cell is an
@@ -8908,9 +6405,10 @@ def server(input, output, session):
             )
             parts.append('<tr class="' + row_cls + '" onclick="' + click + '">')
             parts.append(f'<td class="triton-col-rank">{int(record["triton_rank"])}</td>')
+            badge = ""
             parts.append(
                 '<td><div class="triton-table-player">'
-                f'{html.escape(str(record["name"]))}</div>'
+                f'{html.escape(str(record["name"]))}{badge}</div>'
                 + (f'<div class="triton-table-meta">{html.escape(meta)}</div>' if meta else "")
                 + "</td>"
             )
@@ -8954,16 +6452,21 @@ def server(input, output, session):
         parts.append("</tbody></table></div>")
         return ui.HTML("".join(parts))
 
+
     @reactive.effect
     @reactive.event(input.hist_select_row)
     def _hist_select_row():
         row_id = str(input.hist_select_row() or "").strip()
         if not row_id:
             return
-        hist_modal_exclude_low_sample_state.set(False)
         source_row = historical_row_by_id(row_id)
         if source_row is None:
             return
+        modal_player.set(None)
+        modal_req.set(None)
+        hist_selected.set(row_id)
+        hist_modal_selected.set(row_id)
+        hist_modal_exclude_low_sample_state.set(False)
         ui.modal_show(
             make_historical_profile_modal(
                 source_row,
@@ -9094,7 +6597,6 @@ def server(input, output, session):
                     ui.tags.td(str(row.get("conf", "") or "\u2014")),
                     ui.tags.td(str(row.get("team", "") or "\u2014")),
                     ui.tags.td(str(row.get("pos", "") or "\u2014")),
-                    ui.tags.td(str(row.get("archetype", "") or "\u2014")),
                     ui.tags.td(_format_compare_value("height_inches", row.get("height_inches"))),
                     ui.tags.td(f"{_as_float(row.get('mins_per_game')):.1f}" if pd.notna(_as_float(row.get("mins_per_game"))) else "\u2014"),
                     ui.tags.td(f"{_as_float(row.get('pts_per_game')):.1f}" if pd.notna(_as_float(row.get("pts_per_game"))) else "\u2014"),
@@ -9115,7 +6617,6 @@ def server(input, output, session):
                         ui.tags.th(sort_label("Conference", "conf")),
                         ui.tags.th(sort_label("Team", "team")),
                         ui.tags.th(sort_label("Pos", "pos")),
-                        ui.tags.th(sort_label("Archetype", "archetype")),
                         ui.tags.th("Height"),
                         ui.tags.th(sort_label("MPG", "mins_per_game")),
                         ui.tags.th(sort_label("PPG", "pts_per_game")),
@@ -9274,22 +6775,12 @@ def server(input, output, session):
                 ui.div({"class": "wl-empty"},
                        ui.div("☆", class_="wl-star"),
                        ui.div("No players starred yet."),
-                       ui.div("Open any player profile and click ☆ to add them here.",
+                       ui.div("Click ☆ in Ratings or on a player profile to save them here.",
                               style="color:var(--ink-3);max-width:280px;text-align:center;line-height:1.5")))
 
         cards = []
-        for pid in wl:
-            if pid.startswith("d1"):
-                df_, div_ = d1_df, "D-I"
-            elif pid.startswith("d3"):
-                df_, div_ = d3_df, "D-III"
-            else:
-                df_, div_ = d2_df, "D-II"
-            row_ = df_[df_["id"] == pid]
-            if row_.empty:
-                continue
-            r   = row_.iloc[0]
-            pc_ = ARCHETYPE_COLOR.get(r["primary_archetype"], POS_COLOR.get(r["pos"], "#888"))
+        for pid, r, _, div_ in watchlist_rows(wl):
+            pc_ = POS_COLOR.get(r["pos"], "#888")
             open_js = f"Shiny.setInputValue('wl_open_player','{pid}',{{priority:'event'}})"
             cards.append(
                 ui.div(
@@ -9301,7 +6792,7 @@ def server(input, output, session):
                         "★"),
                     ui.div(r["name"], class_="wl-card-name"),
                     ui.div(
-                        ui.span(archetype_label(r["primary_archetype"]), class_="pos-badge",
+                        ui.span(r["pos"], class_="pos-badge",
                                 style=f"color:{pc_};border-color:{pc_}"),
                         ui.span(
                             str(r["archetype_v2_primary_label"]),
@@ -9322,6 +6813,20 @@ def server(input, output, session):
                                   ui.div("FG%", class_="l"), class_="wl-stat")),
                 ))
 
+        ratings_players = [(pid, ratings_watchlist_player(pid)) for pid in wl]
+        for pid, (name, team) in sorted(
+                (entry for entry in ratings_players if entry[1]), key=lambda entry: entry[1]):
+            cards.append(ui.div(
+                ui.tags.button(
+                    "★", type="button", class_="wl-remove", title="Remove from watchlist",
+                    aria_label=f"Remove {name} from Watchlist", data_player_id=pid,
+                    onclick="Shiny.setInputValue('ratings_watchlist_toggle',this.dataset.playerId,{priority:'event'})",
+                ),
+                ui.div(name, class_="wl-card-name"),
+                ui.div(f"{team} · Ratings", class_="wl-card-meta"),
+                class_="wl-card", style="cursor:default",
+            ))
+
         n   = len(wl)
         vis = "inline-block" if n else "none"
         js  = f"var b=document.getElementById('wl-badge');if(b){{b.textContent='{n}';b.style.display='{vis}';}}"
@@ -9329,72 +6834,11 @@ def server(input, output, session):
             ui.tags.script(js),
             ui.div({"class": "wl-grid"}, *cards))
 
-    @output
-    @render.ui
-    def ucsd_tab_ui():
-        payload = build_watchlist_lineup_candidates(watchlist.get())
-        # Keep the iframe payload lean enough for query-string transport.
-        query_payload = [
-            {
-                key: value
-                for key, value in candidate.items()
-                if key != "note"
-            }
-            for candidate in payload
-        ]
-        cache_buster = "20260821b"
-        src = f"ucsd_lineup_predictor.html?v={cache_buster}"
-        if query_payload:
-            src = (
-                f"{src}&watchlist="
-                f"{quote(json.dumps(query_payload, separators=(',', ':')))}"
-            )
-        return ui.div(
-            {"id": "ucsd-tab", "class": "tab-panel"},
-            ui.tags.iframe(
-                id="ucsd-lineup-frame",
-                src=src,
-                style="flex:1; width:100%; height:100%; border:none;",
-            ),
-        )
-
-    @output
-    @render.ui
-    def watchlist_lineup_data():
-        payload = build_watchlist_lineup_candidates(watchlist.get())
-        payload_json = json.dumps(payload).replace("</", "<\\/")
-        return ui.div(
-            payload_json,
-            id="watchlist-lineup-data",
-            style="display:none;",
-            **{"data-count": str(len(payload))}
-        )
-
-    @output
-    @render.ui
-    def watchlist_lineup_sync():
-        payload = build_watchlist_lineup_candidates(watchlist.get())
-        payload_json = json.dumps(payload).replace("</", "<\\/")
-        script = f"""
-        (function() {{
-          const payload = {payload_json};
-          try {{
-            localStorage.setItem({json.dumps(WATCHLIST_LINEUP_STORAGE_KEY)}, JSON.stringify(payload));
-          }} catch (err) {{}}
-          const frame = document.getElementById('ucsd-lineup-frame');
-          if (frame && frame.contentWindow) {{
-            frame.contentWindow.postMessage({{
-              type: 'ucsd-watchlist-lineup-sync',
-              payload
-            }}, window.location.origin);
-          }}
-        }})();
-        """
-        return ui.tags.script(script)
 
     @output
     @render_widget
     def watchlist_radar():
+        req(input.active_tab() == "wl")
         selected = [pid for pid in radar_selected.get() if pid in watchlist.get()][:2]
         stats = [key for key in radar_stat_selected.get() if key in RADAR_STAT_LOOKUP]
         return make_watchlist_radar(selected, stats)

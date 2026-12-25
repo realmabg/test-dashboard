@@ -579,3 +579,15 @@ html, body {
 ::-webkit-scrollbar       { width: 6px; }
 ::-webkit-scrollbar-thumb { background: var(--rule-2); }
 ::-webkit-scrollbar-track { background: transparent; }
+
+#modal_similarity_pool {
+  background-color: var(--bg-2);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  font-size: 13px;
+  color-scheme: dark;
+}
+#modal_similarity_pool option { background-color: #101827; color: #e4ebf5; }
+.sim-row .following-season { margin-top: 4px; color: var(--accent); font-size: 11px; }
+.sim-row.historical .meta { flex-wrap: wrap; }
