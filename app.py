@@ -17,6 +17,7 @@ from data_engine import (
     POS_COLOR, POS_LABEL, POSITIONS, CLASSES, height_str,
 )
 from pages.division_i.core_v3 import score_current_players
+from ratings.page.profile_stats import profile_display
 from pages.division_i.data import load_division_i
 from pages.division_i.view import make_division_i_tab, snapshot_note
 from pages.historical_players.data import (
@@ -649,6 +650,8 @@ def triton_format_target(metric, target):
 # ─────────────────────────────────────────────────────────────────────────
 
 def stat_box(lbl, val, avg):
+    if str(val).lower() == "nan":
+        return ui.div(ui.div("—", class_="num"), ui.div(lbl, class_="lbl"), class_="stat-cell")
     delta = float(val) - float(avg)
     sign  = "+" if delta >= 0 else ""
     cls   = "up" if delta > 0.001 else ("down" if delta < -0.001 else "")
@@ -2055,7 +2058,7 @@ def historical_comps_for_player(row, n_comp: int = 5, pool_key: str = "all"):
 
 def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, watchlist,
                       similarity_metric="mahalanobis", similarity_view="current",
-                      historical_pool="all"):
+                      historical_pool="all", profile_data=None):
     row  = df[df["id"] == player_id].iloc[0]
     if similarity_metric not in SIMILARITY_METRIC_LABELS:
         similarity_metric = "mahalanobis"
@@ -2097,6 +2100,10 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
     mid_fgm_share = (mid_made_total / total_made) if total_made else 0.0
     three_fgm_share = (three_made_total / total_made) if total_made else 0.0
 
+    source_note = None
+    if division_label == "D-I" and D1.get("retrieved_at") is not None:
+        snapshot_date = D1["retrieved_at"].tz_convert("America/Los_Angeles").date()
+        row, league_avg, source_note = profile_display(row, league_avg, profile_data, snapshot_date)
     pf_value = pd.to_numeric(pd.Series([row.get("pf", np.nan)]), errors="coerce").iloc[0]
     season_statline = [
         stat_box("MIN", f"{row['mpg']:.1f}", league_avg["mpg"]),
@@ -2130,7 +2137,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
             ("3P%", row.get("tp", np.nan), league_avg.get("tp", 0), True),
             ("USG%", row.get("usg", np.nan), league_avg.get("usg", 0), True),
             ("FT%", row.get("ft", np.nan), league_avg.get("ft", 0), True),
-            ("FTR", row.get("ftr", np.nan), league_avg.get("ftr", 0), False),
+            ("FTR%", row.get("ftr", np.nan), league_avg.get("ftr", 0), False),
             ("TOV%", row.get("tov_pct", np.nan), league_avg.get("tov_pct", 0), False),
             ("PF/40", row.get("pf_per_40", np.nan), league_avg.get("pf_per_40", 0), False),
         ]
@@ -2155,7 +2162,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         ("3P%", row["tp"],  league_avg["tp"],  0.55, lambda v: f"{v*100:.1f}%"),
         ("TS%", row["ts"],  league_avg["ts"],  0.75, lambda v: f"{v*100:.1f}%"),
     ]
-    bars = [bar_row(l, pv, av, mx, fmt) for l, pv, av, mx, fmt in bar_defs]
+    bars = [bar_row(l, pv, av, mx, fmt) for l, pv, av, mx, fmt in bar_defs if pd.notna(pv)]
     archetype_v2_scores = []
     if division_label == "D-I" and has_archetype_v2:
         for code in ARCHETYPE_V2_ORDER:
@@ -2408,6 +2415,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                        ) if efficiency_statline else ui.div(),
                    ) if efficiency_statline else ui.div(),
                ),
+               ui.div(source_note, class_="qual-note") if source_note else None,
                ui.div({"class": "statline", "id": season_panel_id, "style": "display:grid;"}, *season_statline),
                ui.div({"class": "statline", "id": eff_panel_id, "style": "display:none;"}, *efficiency_statline),
                ui.div("vs. League Average ",
@@ -4957,7 +4965,7 @@ def server(input, output, session):
     d3_dim    = reactive.Value(set())
     watchlist = reactive.Value(set())
     modal_req = reactive.Value(None)
-    ratings_tab_server(
+    profile_data = ratings_tab_server(
         input, session, watchlist=watchlist, roster=d1_df, team_key=normalize_team_lookup_key,
         open_profile=lambda player_id: modal_req.set((player_id, object())),
     )
@@ -5445,7 +5453,8 @@ def server(input, output, session):
         row = df_[df_["id"] == pid]
         if row.empty: return
         modal_player.set(pid)
-        ui.modal_show(make_detail_modal(pid, df_, la_, sf_, div_, wl, metric_, view_, pool_))
+        ui.modal_show(make_detail_modal(pid, df_, la_, sf_, div_, wl, metric_, view_, pool_,
+                                        profile_data() if div_ == "D-I" else None))
 
     @reactive.effect
     @reactive.event(input.modal_similarity_metric)

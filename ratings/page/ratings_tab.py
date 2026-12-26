@@ -21,6 +21,7 @@ from ratings.projections.player_projections import (
 )
 from ratings.projections.projection_keys import name_key
 
+from ratings.page.profile_stats import profile_stats
 from ratings.projections.validate import validate as validate_forecast
 
 PROJECTIONS_URL = (
@@ -410,6 +411,12 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
             column, ascending = "rapm", False
         return ui.HTML(render_ratings_board(rows, column, ascending, watchlist.get(), forecasts.get()))
 
+    @reactive.calc
+    def profile_data():
+        return profile_stats(stats_board())
+
+    return profile_data
+
 
 def unique_player_ids(keys, player_ids):
     index = pd.Series(list(keys), dtype=object)
@@ -473,7 +480,10 @@ def linked_profile_ids(identities, season, roster, team_key, crosswalk):
                 continue
         if torvik_id and exact_torvik and torvik_id != exact_torvik:
             exact = None
-        matches.append(by_torvik.get(torvik_id) or exact)
+        candidate = by_torvik.get(torvik_id)
+        if candidate and teams_by_profile.get(candidate) != school:
+            candidate = None
+        matches.append((candidate or exact) if unique_identity else None)
     return matches
 
 

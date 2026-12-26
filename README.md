@@ -2,7 +2,7 @@
 
 This is the public test site for Adrian Kong’s college basketball dashboard. It adapts the shared [NCAA dashboard](https://github.com/Siddhu-S/ncaa-player-dashboard) from revision 084b053. Deployments here do not publish to the personal or shared dashboard.
 
-Ratings loads the CSV and forecasts from realmabg/ncaa-player-dashboard on page load, with bundled snapshots available during outages. Division I stats have their own cutoff. Division II and III are 2025–26 archives. The Watchlist, Tracker and Player Mold settings are scoped to the current browser tab.
+Ratings loads the CSV and forecasts from realmabg/ncaa-player-dashboard on page load, with bundled snapshots available during outages. D-I detail cards use the same live Ratings boxes for matched players. Shot breakdowns, assisted shots, TS%, PORPAG, filters, similarity and archetype inputs use the dated Division I snapshot. Missing per-game columns and unmatched players retain the labeled snapshot values. Division II and III are 2025–26 archives. The Watchlist, Tracker and Player Mold settings are scoped to the current browser tab.
 
 ## Building the site
 
