@@ -201,7 +201,7 @@
 }
 
 #ratings-tab .triton-table th.ratings-impact-column,
-#ratings-tab .ratings-table--frozen th:nth-child(n+6) {
+#ratings-tab .ratings-table--frozen th:nth-child(n+6):not(.ratings-average-header) {
   text-align: right;
 }
 

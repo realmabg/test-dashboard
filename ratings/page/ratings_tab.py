@@ -555,7 +555,9 @@ def sort_header(column, label, sort_column, ascending, *, definition=None):
     cell_class = ""
     if column in dict(RATING_COLUMNS):
         cell_class = f' class="{impact_classes(column)}"'
-    elif column == "games" or column in GAME_AVERAGE_COLUMNS:
+    elif column in GAME_AVERAGE_COLUMNS:
+        cell_class = ' class="ratings-games-column ratings-average-header"'
+    elif column == "games":
         cell_class = ' class="ratings-games-column"'
     click = f"Shiny.setInputValue('ratings_sort_click','{column}',{{priority:'event'}})"
     title = f' title="{html.escape(definition, quote=True)}"' if definition else ""
