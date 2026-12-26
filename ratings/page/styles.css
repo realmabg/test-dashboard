@@ -334,3 +334,14 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+
+/* Override the dashboard's full-size plot rule on the two toolbar outputs. */
+#ratings-tab .triton-results-head > .shiny-bound-output {
+  width: auto !important;
+  height: auto !important;
+}
+#ratings-tab .triton-results-head {
+  align-items: center;
+  flex: none;
+}
+#ratings-tab .ratings-csv-link { padding: 5px 0; }
