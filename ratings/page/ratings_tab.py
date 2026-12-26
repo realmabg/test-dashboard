@@ -21,8 +21,14 @@ from ratings.projections.player_projections import (
 )
 from ratings.projections.projection_keys import name_key
 
+from ratings.projections.validate import validate as validate_forecast
+
+PROJECTIONS_URL = (
+    "https://raw.githubusercontent.com/realmabg/ncaa-player-dashboard/"
+    "main/ratings/projections/player_projections.json"
+)
 CSV_URL = (
-    "https://raw.githubusercontent.com/Siddhu-S/ncaa-player-dashboard/"
+    "https://raw.githubusercontent.com/realmabg/ncaa-player-dashboard/"
     "ratings-data/player-ratings.csv"
 )
 IDENTITY_COLUMNS = (("player_name", "Player"), ("team", "Team"))
@@ -123,19 +129,19 @@ def ratings_tab_ui(*, selected=False):
     )
 
 
-async def fetch_csv():
+async def fetch_feed(url):
     try:
         from pyodide.http import pyfetch
     except ModuleNotFoundError:
         def fetch():
-            with urlopen(Request(CSV_URL, headers={"Cache-Control": "no-cache"}), timeout=15) as response:
+            with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=15) as response:
                 return response.read()
 
         return await asyncio.to_thread(fetch)
 
-    response = await pyfetch(CSV_URL, cache="no-cache")
+    response = await pyfetch(url, cache="no-cache")
     if not response.ok:
-        raise OSError(f"Ratings CSV returned HTTP {response.status}")
+        raise OSError(f"Dashboard feed returned HTTP {response.status}")
     return await response.bytes()
 
 
@@ -190,11 +196,30 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
 
     @reactive.extended_task
     async def download_ratings(previous):
-        raw = await asyncio.wait_for(fetch_csv(), timeout=20)
+        raw = await asyncio.wait_for(fetch_feed(CSV_URL), timeout=20)
         return raw, checked_snapshot(raw, previous)
+
+    forecasts = reactive.Value(projections_for_season(2027))
+
+    @reactive.extended_task
+    async def download_forecast():
+        raw = await asyncio.wait_for(fetch_feed(PROJECTIONS_URL), timeout=25)
+        candidate = json.loads(raw)
+        validate_forecast(candidate)
+        return candidate
+
+    @reactive.effect
+    def apply_forecast():
+        if download_forecast.status() == "success":
+            candidate = download_forecast.result()
+            with reactive.isolate():
+                current = forecasts.get()
+                if not current or candidate["updated_through"] > current["updated_through"]:
+                    forecasts.set(candidate)
 
     @reactive.effect
     def preload_ratings():
+        download_forecast()
         with reactive.isolate():
             download_ratings(snapshot.get())
 
@@ -266,7 +291,7 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
             source = " · Checking for newer ratings…"
         meta = current.iloc[0]
         season = int(meta["season"])
-        projections = projections_for_season(season)
+        projections = forecasts.get() if season == 2027 else projections_for_season(season)
         date = projections.get("updated_through") if projections else None
         note = f" · Projections through {date}" if date else ""
         return ui.p(f"{season - 1}–{str(season)[-2:]} season · Games through {meta['through_date']}{note}{source}")
@@ -276,9 +301,9 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
         frame = snapshot.get()
         if frame is None:
             return None
-        board = with_stat_percentiles(frame)
+        board = with_stat_percentiles(frame, forecasts.get())
         season = int(frame["season"].iloc[0])
-        projections = projections_for_season(season)
+        projections = forecasts.get() if season == 2027 else projections_for_season(season)
         crosswalk = projections["names"] if projections else {}
         identities = list(frame[["player_name", "team"]].fillna("").itertuples(index=False, name=None))
         return board.assign(
@@ -374,7 +399,7 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
         column, ascending = sort.get()
         if column not in rows:
             column, ascending = "rapm", False
-        return ui.HTML(render_ratings_board(rows, column, ascending, watchlist.get()))
+        return ui.HTML(render_ratings_board(rows, column, ascending, watchlist.get(), forecasts.get()))
 
 
 def unique_player_ids(keys, player_ids):
@@ -478,8 +503,8 @@ def skill_specs(frame, projections):
     return STAT_SPECS if daily_efficiency(frame) else []
 
 
-def with_stat_percentiles(frame):
-    projections = projections_for_season(int(frame.iloc[0]["season"]))
+def with_stat_percentiles(frame, projections=None):
+    projections = projections or projections_for_season(int(frame.iloc[0]["season"]))
     directions = {column: True for column, _ in RATING_COLUMNS if column in frame}
     stats = skill_specs(frame, projections)
     if stats:
@@ -583,8 +608,8 @@ def watchlist_cell(player_id, player, team, saved):
     )
 
 
-def render_ratings_board(rows, sort_column, ascending, watchlist):
-    projections = projections_for_season(int(rows.iloc[0]["season"]))
+def render_ratings_board(rows, sort_column, ascending, watchlist, projections=None):
+    projections = projections or projections_for_season(int(rows.iloc[0]["season"]))
     stats = skill_specs(rows, projections)
     live = daily_efficiency(rows)
     matched_efficiency = str(rows.iloc[0].get("model_version", "")).endswith(f"+{EFFICIENCY_METHOD}")

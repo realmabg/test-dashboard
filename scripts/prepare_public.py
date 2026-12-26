@@ -15,7 +15,7 @@ patterns = [
     "pages/triton_zone/*.*", "pages/historical_players/*.*", "ratings/__init__.py",
     "ratings/daily/efficiency.py", "ratings/page/*.*", "ratings/projections/__init__.py",
     "ratings/projections/player_projections.py", "ratings/projections/projection_keys.py",
-    "ratings/projections/player_projections.json",
+    "ratings/projections/player_projections.json", "ratings/projections/validate.py",
 ]
 if (root / "dashboard_source_dates.json").exists():
     patterns.append("dashboard_source_dates.json")
