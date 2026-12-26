@@ -26,3 +26,9 @@ for conference in ['all', 'BW', 'B10', 'SEC', 'WCC']:
     if conference != 'all':
         assert all(m['next_conf'] == conference and m['next_season'] == m['season'] + 1 for m in matches)
 print('Public dashboard checks passed')
+
+from ratings.page.ratings_tab import bundled_ratings, checked_snapshot
+ratings = checked_snapshot(bundled_ratings())
+assert len(ratings) > 4000 and ratings["team"].nunique() > 300
+assert ratings["epm"].notna().any()
+print("Bundled ratings checked", len(ratings), ratings.iloc[0]["through_date"])

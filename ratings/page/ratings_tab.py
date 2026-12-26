@@ -3,6 +3,7 @@ import asyncio
 import base64
 import binascii
 import csv
+import gzip
 import html
 import json
 from collections import Counter
@@ -113,7 +114,7 @@ def ratings_tab_ui(*, selected=False):
             ui.div(
                 {"class": "triton-results-head"},
                 ui.output_text("ratings_results_count"),
-                ui.a("Open CSV", href=CSV_URL, target="_blank", rel="noopener",
+                ui.download_link("ratings_csv", "Download CSV",
                      class_="triton-results-note ratings-csv-link"),
             ),
             ui.div({"class": "triton-table-card", "role": "region", "tabindex": "0",
@@ -161,17 +162,41 @@ def read_ratings(raw):
     return frame
 
 
+def bundled_ratings():
+    return gzip.decompress(Path(__file__).with_name("player-ratings.csv.gz").read_bytes())
+
+
+def checked_snapshot(raw, previous=None):
+    frame = read_ratings(raw)
+    meta = frame.iloc[0]
+    through = pd.Timestamp(meta["through_date"])
+    if pd.isna(through) or int(meta["season"]) != 2027 or frame["through_date"].nunique() != 1:
+        raise ValueError("Unexpected ratings season or coverage date")
+    if previous is not None:
+        if through < pd.Timestamp(previous.iloc[0]["through_date"]) or len(frame) < .9 * len(previous):
+            raise ValueError("Ignoring an older or incomplete ratings feed")
+    return frame
+
+
 def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_profile):
-    snapshot = reactive.Value(None)
+    initial = bundled_ratings()
+    snapshot = reactive.Value(checked_snapshot(initial))
+    csv_bytes = reactive.Value(initial)
     sort = reactive.Value(("epm", False))
 
+    @render.download(filename="player-ratings.csv", media_type="text/csv")
+    def ratings_csv():
+        yield csv_bytes.get()
+
     @reactive.extended_task
-    async def download_ratings():
-        return read_ratings(await asyncio.wait_for(fetch_csv(), timeout=20))
+    async def download_ratings(previous):
+        raw = await asyncio.wait_for(fetch_csv(), timeout=20)
+        return raw, checked_snapshot(raw, previous)
 
     @reactive.effect
     def preload_ratings():
-        download_ratings()
+        with reactive.isolate():
+            download_ratings(snapshot.get())
 
     @reactive.effect
     @reactive.event(input.ratings_sort_click)
@@ -190,13 +215,20 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
     @reactive.event(input.active_tab)
     def retry_ratings():
         if input.active_tab() == "ratings" and download_ratings.status() == "error":
-            download_ratings()
+            download_ratings(snapshot.get())
 
     @reactive.effect
     def apply_ratings():
         if download_ratings.status() != "success":
             return
-        frame = download_ratings.result()
+        raw, frame = download_ratings.result()
+        if raw != csv_bytes.get():
+            csv_bytes.set(raw)
+            snapshot.set(frame)
+
+    @reactive.effect
+    def update_choices():
+        frame = snapshot.get()
         teams = sorted(frame["team"].dropna().unique())
         conferences = sorted(frame["conference"].dropna().unique())
         with reactive.isolate():
@@ -206,14 +238,10 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
                             selected=team if team in teams else [], session=session)
         ui.update_selectize("ratings_conference", choices=conferences,
                             selected=conference if conference in conferences else [], session=session)
-        snapshot.set(frame)
 
     @render.ui
     def ratings_last_updated():
         current = snapshot.get()
-        if current is None:
-            return ("Ratings update date unavailable" if download_ratings.status() == "error"
-                    else "Checking the Ratings update date…")
         meta = current.iloc[0]
         timestamp = pd.to_datetime(meta.get("calculated_at"), utc=True, errors="coerce")
         through = meta.get("efficiency_through_date") if daily_efficiency(current) else None
@@ -230,15 +258,18 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
     @render.ui
     def ratings_status():
         current = snapshot.get()
-        if current is None:
-            return ("The ratings CSV is unavailable. Reopen the tab to retry."
-                    if download_ratings.status() == "error" else "Loading the daily ratings…")
+        status = download_ratings.status()
+        source = ""
+        if status == "error":
+            source = " · Showing saved ratings. Select Ratings to retry the live update."
+        elif status != "success":
+            source = " · Checking for newer ratings…"
         meta = current.iloc[0]
         season = int(meta["season"])
         projections = projections_for_season(season)
         date = projections.get("updated_through") if projections else None
         note = f" · Projections through {date}" if date else ""
-        return ui.p(f"{season - 1}–{str(season)[-2:]} season · Games through {meta['through_date']}{note}")
+        return ui.p(f"{season - 1}–{str(season)[-2:]} season · Games through {meta['through_date']}{note}{source}")
 
     @reactive.calc
     def stats_board():
