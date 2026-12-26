@@ -40,7 +40,9 @@ jobs:
           path: ~/.cache/shinylive
           key: shinylive-assets-${{ steps.shinylive-version.outputs.version }}
       - run: python scripts/prepare_public.py build/public
+      - run: python scripts/refresh_saved_ratings.py build/public
       - run: python scripts/test_public_dashboard.py build/public
+      - run: python -m unittest scripts.test_ratings_profile
       - run: shinylive export build/public build/site
       - run: python scripts/inject_shinylive_cache_bust.py build/site/index.html "$DASHBOARD_SOURCE_SHA"
       - run: rsync -a --delete build/site/ docs/

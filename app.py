@@ -17,7 +17,6 @@ from data_engine import (
     POS_COLOR, POS_LABEL, POSITIONS, CLASSES, height_str,
 )
 from pages.division_i.core_v3 import score_current_players
-from ratings.page.profile_stats import profile_display
 from pages.division_i.data import load_division_i
 from pages.division_i.view import make_division_i_tab, snapshot_note
 from pages.historical_players.data import (
@@ -33,6 +32,7 @@ from pages.triton_zone.scoring import (
 from pages.triton_zone.view import make_triton_tab
 from ratings.page.ratings_tab import (
     CSV_URL as RATINGS_CSV_URL, ratings_tab_server, ratings_tab_ui, ratings_watchlist_player,
+    ratings_detail, stat_box,
 )
 
 HERE = Path(__file__).parent
@@ -400,19 +400,19 @@ def make_shot_profile_pie_html(row, player_id):
         {
             "label": "RIM",
             "share_pct": (rim_attempts / total_attempts) * 100,
-            "fg_pct": float(pd.to_numeric(pd.Series([row.get("rim_fg_pct", 0)]), errors="coerce").iloc[0] or 0),
+            "fg_pct": rim_made / rim_attempts if rim_attempts else 0,
             "assist_pct": float(pd.to_numeric(pd.Series([row.get("rim_assisted_pct", 0)]), errors="coerce").iloc[0] or 0),
         },
         {
             "label": "3PT",
             "share_pct": (three_attempts / total_attempts) * 100,
-            "fg_pct": float(pd.to_numeric(pd.Series([row.get("tp", 0)]), errors="coerce").iloc[0] or 0),
+            "fg_pct": three_made / three_attempts if three_attempts else 0,
             "assist_pct": float(pd.to_numeric(pd.Series([row.get("three_assisted_pct", 0)]), errors="coerce").iloc[0] or 0),
         },
         {
             "label": "MID",
             "share_pct": (mid_attempts / total_attempts) * 100,
-            "fg_pct": float(pd.to_numeric(pd.Series([row.get("mid_fg_pct", 0)]), errors="coerce").iloc[0] or 0),
+            "fg_pct": mid_made / mid_attempts if mid_attempts else 0,
             "assist_pct": float(pd.to_numeric(pd.Series([row.get("mid_assisted_pct", 0)]), errors="coerce").iloc[0] or 0),
         },
     ]
@@ -462,7 +462,7 @@ def make_shot_profile_pie_html(row, player_id):
         assist_pct = segment["assist_pct"]
         hover = (
             f"{label} · 100.0% of FGA · "
-            f"{fg_pct * 100:.1f}% FG · {assist_pct * 100:.1f}% assisted"
+            f"{fg_pct * 100:.1f}% FG · {pct_display(assist_pct) if fg_pct else 'N/A'} assisted"
         )
         hover_attr = html.escape(hover, quote=True)
         svg_parts.append(
@@ -498,7 +498,7 @@ def make_shot_profile_pie_html(row, player_id):
         assist_pct = segment["assist_pct"]
         hover = (
             f"{label} · {share_pct:.1f}% of FGA · "
-            f"{fg_pct * 100:.1f}% FG · {assist_pct * 100:.1f}% assisted"
+            f"{fg_pct * 100:.1f}% FG · {pct_display(assist_pct) if fg_pct else 'N/A'} assisted"
         )
         hover_attr = html.escape(hover, quote=True)
         svg_parts.append(
@@ -649,19 +649,8 @@ def triton_format_target(metric, target):
 # SHARED UI HELPERS
 # ─────────────────────────────────────────────────────────────────────────
 
-def stat_box(lbl, val, avg):
-    if str(val).lower() == "nan":
-        return ui.div(ui.div("—", class_="num"), ui.div(lbl, class_="lbl"), class_="stat-cell")
-    delta = float(val) - float(avg)
-    sign  = "+" if delta >= 0 else ""
-    cls   = "up" if delta > 0.001 else ("down" if delta < -0.001 else "")
-    return ui.div({"class": "stat-cell"},
-                  ui.div(str(val), class_="num"),
-                  ui.div(lbl,      class_="lbl"),
-                  ui.div(f"{sign}{delta:.1f} vs avg", class_=f"delta {cls}"))
-
 def bar_row(lbl, pv, av, mx, fmt=None):
-    fmt = fmt or (lambda v: f"{v:.2f}")
+    fmt = fmt or (lambda v: f"{v:.1f}")
     wp  = min(100.0, (pv / mx) * 100) if mx else 0.0
     wa  = min(100.0, (av / mx) * 100) if mx else 0.0
     return ui.div({"class": "cmp-row"},
@@ -2100,31 +2089,40 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
     mid_fgm_share = (mid_made_total / total_made) if total_made else 0.0
     three_fgm_share = (three_made_total / total_made) if total_made else 0.0
 
+    ratings = None
+    if division_label == "D-I" and profile_data is not None:
+        matches = profile_data.loc[profile_data["profile_id"].eq(player_id)]
+        if len(matches) == 1:
+            ratings = ratings_detail(profile_data, matches.iloc[0])
     source_note = None
-    if division_label == "D-I" and D1.get("retrieved_at") is not None:
-        snapshot_date = D1["retrieved_at"].tz_convert("America/Los_Angeles").date()
-        row, league_avg, source_note = profile_display(row, league_avg, profile_data, snapshot_date)
+    if division_label == "D-I":
+        source_note = ratings["source"] if ratings else "Torvik profile · No unique Ratings match"
     pf_value = pd.to_numeric(pd.Series([row.get("pf", np.nan)]), errors="coerce").iloc[0]
     season_statline = [
-        stat_box("MIN", f"{row['mpg']:.1f}", league_avg["mpg"]),
-        stat_box("PTS", f"{row['ppg']:.1f}", league_avg["ppg"]),
-        stat_box("REB", f"{row['rpg']:.1f}", league_avg["rpg"]),
-        stat_box("AST", f"{row['apg']:.1f}", league_avg["apg"]),
-        stat_box("TOV", f"{row['tov']:.1f}", league_avg["tov"]),
-        stat_box("FOUL", f"{pf_value:.1f}", league_avg["pf"]) if pd.notna(pf_value) else ui.div(),
-        stat_box("STL", f"{row['spg']:.2f}", league_avg["spg"]),
-        stat_box("BLK", f"{row['bpg']:.2f}", league_avg["bpg"]),
-        stat_box("FG%", f"{row['fg']*100:.1f}", league_avg["fg"] * 100),
-        stat_box("3P%", f"{row['tp']*100:.1f}", league_avg["tp"] * 100),
-        stat_box("FT%", f"{row['ft']*100:.1f}", league_avg["ft"] * 100),
+        stat_box("MIN", row['mpg'], league_avg["mpg"]),
+        stat_box("PTS", row['ppg'], league_avg["ppg"]),
+        stat_box("REB", row['rpg'], league_avg["rpg"]),
+        stat_box("AST", row['apg'], league_avg["apg"]),
+        stat_box("TOV", row['tov'], league_avg["tov"]),
+        stat_box("FOUL", pf_value, league_avg["pf"]) if pd.notna(pf_value) else ui.div(),
+        stat_box("STL", row['spg'], league_avg["spg"]),
+        stat_box("BLK", row['bpg'], league_avg["bpg"]),
+        stat_box("FG%", row['fg']*100, league_avg["fg"] * 100),
+        stat_box("3P%", row['tp']*100, league_avg["tp"] * 100),
+        stat_box("FT%", row['ft']*100, league_avg["ft"] * 100),
     ]
     bpm_value = pd.to_numeric(pd.Series([row.get("bpm", np.nan)]), errors="coerce").iloc[0]
-    porpag_value = pd.to_numeric(pd.Series([row.get("porpag", np.nan)]), errors="coerce").iloc[0]
     has_archetype_v2 = bool(row.get("archetype_v2_available", False)) or pd.notna(
         row.get("archetype_v2_primary_label", pd.NA)
     )
-    if pd.notna(assisted_fg_pct):
-        season_statline.append(stat_box("AST'D FG%", f"{assisted_fg_pct*100:.1f}", 0))
+    if division_label == "D-I":
+        made = df["rim_made_total"] + df["pbp_mid_made"] + df["pbp_three_made"]
+        assisted_mean = df.loc[made > 0, "assisted_fg_pct"].mean()
+        assisted_box = stat_box("AST'D FG%", assisted_fg_pct * 100 if total_made > 0 else None,
+                                assisted_mean * 100)
+        season_statline.append(assisted_box)
+    elif pd.notna(assisted_fg_pct):
+        season_statline.append(stat_box("AST'D FG%", assisted_fg_pct * 100, None))
     efficiency_statline = []
     if division_label == "D-I":
         efficiency_defs = [
@@ -2137,19 +2135,17 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
             ("3P%", row.get("tp", np.nan), league_avg.get("tp", 0), True),
             ("USG%", row.get("usg", np.nan), league_avg.get("usg", 0), True),
             ("FT%", row.get("ft", np.nan), league_avg.get("ft", 0), True),
-            ("FTR%", row.get("ftr", np.nan), league_avg.get("ftr", 0), False),
+            ("FTR", row.get("ftr", np.nan) / 100, league_avg.get("ftr", 0) / 100, False),
             ("TOV%", row.get("tov_pct", np.nan), league_avg.get("tov_pct", 0), False),
             ("PF/40", row.get("pf_per_40", np.nan), league_avg.get("pf_per_40", 0), False),
         ]
         for label, value, avg_value, as_percent in efficiency_defs:
             num = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
             avg_num = pd.to_numeric(pd.Series([avg_value]), errors="coerce").iloc[0]
-            if pd.isna(num):
-                continue
             if as_percent:
-                efficiency_statline.append(stat_box(label, f"{num*100:.1f}", float(avg_num) * 100))
+                efficiency_statline.append(stat_box(label, num*100, float(avg_num) * 100))
             else:
-                efficiency_statline.append(stat_box(label, f"{num:.1f}", float(avg_num)))
+                efficiency_statline.append(stat_box(label, num, float(avg_num)))
     stat_view_id = f"stat-view-{player_id}"
     season_panel_id = f"season-statline-{player_id}"
     eff_panel_id = f"efficiency-statline-{player_id}"
@@ -2162,7 +2158,12 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         ("3P%", row["tp"],  league_avg["tp"],  0.55, lambda v: f"{v*100:.1f}%"),
         ("TS%", row["ts"],  league_avg["ts"],  0.75, lambda v: f"{v*100:.1f}%"),
     ]
-    bars = [bar_row(l, pv, av, mx, fmt) for l, pv, av, mx, fmt in bar_defs if pd.notna(pv)]
+    if ratings is not None:
+        season_statline = list(ratings["season"])
+        season_statline.append(assisted_box)
+        efficiency_statline = ratings["efficiency"]
+        bar_defs = ratings["bars"]
+    bars = [bar_row(l, pv, av, mx, fmt) for l, pv, av, mx, fmt in bar_defs]
     archetype_v2_scores = []
     if division_label == "D-I" and has_archetype_v2:
         for code in ARCHETYPE_V2_ORDER:
@@ -2208,10 +2209,23 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         for tag in player_tags
     ]
 
+    shot_note = None
+    if division_label == "D-I":
+        attempts = sum(row.get(key, 0) for key in
+                       ("rim_attempts_total", "mid_attempts_total", "three_attempts_total"))
+        retrieved = D1.get("retrieved_at")
+        local_stamp = retrieved.tz_convert("America/Los_Angeles") if retrieved is not None else None
+        stamp = f" · retrieved {local_stamp:%b %d, %Y} PT" if retrieved is not None else ""
+        shot_note = ui.div(
+            f"Torvik{stamp} · {int(row['gp'])} player games in season totals. "
+            f"Shot zones and assisted % use {attempts:.0f} tracked attempts. "
+            "Exact game coverage is unavailable. Assisted % is the share of makes assisted in each zone.",
+            class_="bar-note",
+        )
     shot_profile_summary = [
-        ("Rim Assisted", rim_assisted_pct, f"{pct_display(rim_fgm_share)} of FGM"),
-        ("Mid Assisted", mid_assisted_pct, f"{pct_display(mid_fgm_share)} of FGM"),
-        ("3PT Assisted", three_assisted_pct, f"{pct_display(three_fgm_share)} of FGM"),
+        ("Rim Assisted", rim_assisted_pct if rim_made_total > 0 else np.nan, f"{pct_display(rim_fgm_share)} of FGM"),
+        ("Mid Assisted", mid_assisted_pct if mid_made_total > 0 else np.nan, f"{pct_display(mid_fgm_share)} of FGM"),
+        ("3PT Assisted", three_assisted_pct if three_made_total > 0 else np.nan, f"{pct_display(three_fgm_share)} of FGM"),
     ]
     shot_profile_cards = [
         ui.div(
@@ -2365,10 +2379,10 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                       bio_item("Class",    row["cls"]),
                       bio_item("Eligibility Used", str(int(row["eligibility"])), mono=True),
                       bio_item("Height",   height_str(int(row["heightIn"])), mono=True),
-                      bio_item("Games",    str(int(row["gp"])), mono=True),
-                      bio_item("Min/G",    f"{row['mpg']:.1f}", mono=True),
-                      bio_item("BPM",      f"{bpm_value:.1f}" if pd.notna(bpm_value) else "N/A", mono=True),
-                      bio_item("PORPAG",   f"{porpag_value:.2f}" if pd.notna(porpag_value) else "N/A", mono=True)),
+                      bio_item("Games", ratings["games"] if ratings else str(int(row["gp"])), mono=True),
+                      bio_item("Min/G", ratings["mpg"] if ratings else f"{row['mpg']:.1f}", mono=True),
+                      bio_item("BPM", ratings["bpm"] if ratings else (f"{bpm_value:.1f}" if pd.notna(bpm_value) else "—"), mono=True),
+                      bio_item("EPM", ratings["epm"] if ratings else "—", mono=True) if division_label == "D-I" else None),
                ui.div(
                    ui.div("Archetype", class_="col-title"),
                    ui.div(
@@ -2419,7 +2433,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                ui.div({"class": "statline", "id": season_panel_id, "style": "display:grid;"}, *season_statline),
                ui.div({"class": "statline", "id": eff_panel_id, "style": "display:none;"}, *efficiency_statline),
                ui.div("vs. League Average ",
-                      ui.span(f"unweighted mean, all {division_label} players", class_="sub"),
+                      ui.span("Ratings players with available stats" if ratings else f"unweighted mean, all {division_label} players", class_="sub"),
                       class_="col-title"),
                *bars,
                ui.div(ui.tags.b("Bar", style="color:var(--ink-2)"),
@@ -2427,7 +2441,8 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                       ui.tags.b("Tick", style="color:var(--ink-2)"),
                       " = league mean.", class_="bar-note"),
                ui.div(
-                   ui.div("Shot Profile", ui.span("rate · fg% · assisted%", class_="sub"), class_="col-title"),
+                   ui.div("Torvik Shot Profile" if division_label == "D-I" else "Shot Profile", ui.span("rate · fg% · assisted%", class_="sub"), class_="col-title"),
+                   shot_note,
                    ui.div(
                        {"class": "shot-profile-shell"},
                        ui.div({"class": "shot-profile-pie"}, make_shot_profile_pie_html(row, player_id)),

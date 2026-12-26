@@ -34,29 +34,19 @@ assert ratings["epm"].notna().any()
 print("Bundled ratings checked", len(ratings), ratings.iloc[0]["through_date"])
 
 from ratings.page.ratings_tab import linked_profile_ids
-from ratings.page.profile_stats import profile_stats, profile_display
+from ratings.page.ratings_tab import ratings_detail
 profiles = app.d1_df
 ratings["profile_id"] = linked_profile_ids(
     list(zip(ratings.player_name, ratings.team)), 2027, profiles, app.normalize_team_lookup_key,
     projections_for_season(2027)["names"])
-stats = profile_stats(ratings)
-print("Matched D-I profiles", len(stats[0]), "of", len(profiles), flush=True)
-assert len(stats[0]) > 0.95 * len(profiles)
-sample = ratings[ratings.profile_id.isin(stats[0].index) & ratings.actual_three.notna()].iloc[0]
-original = profiles.loc[profiles.id == sample.profile_id].iloc[0]
-display, means, note = profile_display(original, app.d1_league_avg, stats, app.D1["retrieved_at"].tz_convert("America/Los_Angeles").date())
-assert display.ppg == sample.ppg and display.tp == sample.actual_three
-assert display.gp == sample.bpm_games and display.mpg == sample.bpm_minutes / sample.bpm_games
-assert display.tov_pct == 100 * sample.actual_personal_tov
-assert "Ratings through" in note and "Torvik" in note
-assert means["ppg"] == ratings.loc[ratings.bpm.notna(), "ppg"].mean()
-modal = str(app.make_detail_modal(sample.profile_id, profiles, app.d1_league_avg, app.d1_similar_to, "D-I", set(), profile_data=stats))
-assert note in modal and "nan vs avg" not in modal
-assert profile_display(original, app.d1_league_avg, None, "snapshot")[0] is original
-print("Ratings profile checks passed")
-
-# Per-game totals are distinct from per-possession efficiency fields.
-expanded = ratings.assign(tpg=1.2, pfpg=2.0, spg=0.8, bpg=0.3, pf_per_40=3.1)
-extra, _, note = profile_display(original, app.d1_league_avg, profile_stats(expanded), "snapshot")
-assert extra.tov == 1.2 and extra.pf == 2.0 and extra.spg == 0.8 and extra.bpg == 0.3
-assert extra.pf_per_40 == 3.1 and "PF/40" not in note
+linked = ratings.profile_id.dropna()
+assert linked.is_unique and len(linked) > .95 * len(ratings)
+sample = ratings[ratings.profile_id.notna() & ratings.epm.notna()].iloc[0]
+detail = ratings_detail(ratings, sample)
+modal = str(app.make_detail_modal(sample.profile_id, profiles, app.d1_league_avg,
+    app.d1_similar_to, "D-I", set(), profile_data=ratings))
+assert detail["source"] in modal and detail["epm"] in modal
+assert "PORPAG" not in modal and "Torvik Shot Profile" in modal
+assert "tracked attempts" in modal and "nan vs avg" not in modal
+assert modal.count('class="stat-cell"') == 24
+print("Matched", len(linked), "of", len(ratings), "ratings to D-I profiles")
