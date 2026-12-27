@@ -4,7 +4,7 @@ This is the public test site for Adrian Kong’s college basketball dashboard. I
 
 Ratings loads the personal ratings CSV and forecasts on page load, with bundled snapshots for outages. Division I uses the same unfiltered, uniquely matched rows for daily box scores, rates and impact metrics. Players without a box match retain their snapshot counting stats and stay out of Player Mold. All seven Fit Score inputs and rotation-player spreads come from daily boxes. Thresholds and weights remain adjustable.
 
-The 6:30 a.m. and 3:30 p.m. Pacific Torvik job only refreshes the roster snapshot used for shot tracking, archetype scoring and roster details. Matchup generation is disabled. The dated snapshot is retained if the download fails. The December 24 full-coverage ratings snapshot and updated profile logic came from Siddhu-S/ncaa-player-dashboard (defbcc2). Division II and III are 2025–26 archives. The Watchlist, Tracker and Player Mold settings are scoped to the current browser tab.
+The 6:30 a.m. and 3:30 p.m. Pacific Torvik job only refreshes the roster snapshot used for shot tracking, archetype scoring and roster details. Matchup generation is disabled. The dated snapshot is retained if the download fails. The December 24 full-coverage ratings snapshot and updated profile logic came from Siddhu-S/ncaa-player-dashboard (defbcc2). Division II and III are 2025–26 archives. Watchlist cards and radar percentiles read the daily feed. Tracker comparisons show the bundled box-score cutoff and Torvik retrieval date separately. The Watchlist, Tracker and Player Mold settings are scoped to the current browser tab.
 
 ## Building the site
 

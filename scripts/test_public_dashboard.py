@@ -82,3 +82,18 @@ updated = daily_players(app.d1_roster, changed).set_index("id")
 assert updated.loc[sample.profile_id, "tp"] == .123
 assert app.compute_triton_frame(updated.loc[matched.index]).at[sample.profile_id, "triton_val_three_pct"] == 12.3
 print("Verified daily stats and Player Mold inputs for", len(matched), "players")
+
+# A refresh must change both the saved card and its percentile, without a rebuild.
+from ratings.page.ratings_tab import ratings_watchlist_id
+changed["ratings_id"] = [ratings_watchlist_id(n, t) for n, t in zip(changed.player_name, changed.team)]
+changed.loc[sample.name, "ppg"] = 123.4
+watched = daily_players(app.d1_roster, changed)
+for pid in (sample.profile_id, changed.loc[sample.name, "ratings_id"]):
+    rows = app.watchlist_rows([pid], watched, changed)
+    assert len(rows) == 1 and "123.4" in str(app.watchlist_stats(rows[0][1]))
+    trace = app.make_watchlist_radar(rows, ["ppg", "rpg", "apg"]).data[0]
+    assert trace.r[0] == 100 and trace.customdata[0][1] == "123.4"
+assert "Classification and percentages" in modal and "Shot mix, zone FG%" in modal
+assert "Current player similarity" in modal and "Torvik data retrieved" in modal
+assert "Comparison box scores through" in str(app.make_triton_tracker_content([]))
+print("Watchlist refresh and source label checks passed")

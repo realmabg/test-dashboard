@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 import pandas as pd
 from shiny import reactive, render, ui
+from pages.source_dates import game_day
 
 from ratings.daily.efficiency import EFFICIENCY_METHOD, GAME_AVERAGE_KEYS, PROFILE_KEYS, STAT_SPECS
 from ratings.projections.player_projections import (
@@ -304,8 +305,8 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
         season = int(meta["season"])
         projections = forecasts.get() if season == 2027 else projections_for_season(season)
         date = projections.get("updated_through") if projections else None
-        note = f" · Projections through {date}" if date else ""
-        return ui.p(f"{season - 1}–{str(season)[-2:]} season · Games through {meta['through_date']}{note}{source}")
+        note = f" · Projections through {game_day(date)}" if date else ""
+        return ui.p(f"{season - 1}–{str(season)[-2:]} season · Games through {game_day(meta['through_date'])}{note}{source}")
 
     @reactive.calc
     def stats_board():

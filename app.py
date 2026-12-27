@@ -24,7 +24,7 @@ from pages.historical_players.data import (
     load_historical_neighbors, load_historical_player_index, load_historical_scores,
 )
 from pages.historical_players.view import make_historical_beta_tab
-from pages.source_dates import dashboard_source_dates
+from pages.source_dates import dashboard_source_dates, game_day
 from pages.triton_zone.scoring import (
     TRITON_DEFAULT_WEIGHTS, TRITON_SPECIAL_ARCHETYPES, TRITON_SPECIAL_CRITERIA,
     TRITON_ZONE_METRICS, add_triton_columns, build_triton_spreads,
@@ -619,15 +619,29 @@ add_archetype_columns([
 
 # Keep the snapshot used by Core V3, shot tracking and similarity immutable.
 d1_roster = d1_df
+def torvik_note(label):
+    pulled = D1["retrieved_at"].tz_convert("America/Los_Angeles")
+    return ui.div(f"{label} · Torvik data retrieved ",
+                  ui.tags.time(game_day(pulled), datetime=pulled.date().isoformat()),
+                  ui.span(" ⓘ", title="Updated separately from daily ratings. The exact game cutoff is unavailable.",
+                          tabindex="0", **{"aria-label": "Updated separately from daily ratings"}),
+                  class_="snapshot-caption")
+
+
 def initial_division_i():
     feed = checked_snapshot(bundled_ratings())
     projections = projections_for_season(D1_CURRENT_SEASON)
     feed["profile_id"] = linked_profile_ids(list(zip(feed.player_name, feed.team)),
         D1_CURRENT_SEASON, d1_roster, normalize_team_lookup_key, projections["names"] if projections else {})
-    return daily_players(d1_roster, feed)
+    return daily_players(d1_roster, feed), game_day(feed.iloc[0]["efficiency_through_date"])
 
 
-d1_df = initial_division_i()
+d1_df, TRACKER_BOX_DAY = initial_division_i()
+
+
+def comparison_note():
+    return ui.div(ui.div(f"Comparison box scores through {TRACKER_BOX_DAY}", class_="snapshot-caption"),
+                  torvik_note("Shot tracking"))
 TRITON_METRIC_SPREADS = build_triton_spreads(d1_df.loc[d1_df.daily_box])
 add_triton_columns(d1_df, spreads=TRITON_METRIC_SPREADS)
 
@@ -980,6 +994,7 @@ def make_similarity_beta_long_list_modal(source_id: str):
             ui.div(ideal_meta, class_="similarity-beta-ideal-meta"),
             class_="similarity-beta-long-head",
         ),
+        comparison_note(),
         similarity_beta_table_head(),
         ui.div({"class": "similarity-beta-table similarity-beta-table--long"}, *rows),
     )
@@ -1028,6 +1043,7 @@ def make_triton_tracker_content(saved_ids):
                     "Choose a historical player to find similar players in Division I this season. Your selections stay in this tab.",
                     class_="similarity-beta-subtitle",
                 ),
+                comparison_note(),
             ),
         ),
         ui.div(
@@ -1637,7 +1653,7 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
             ui.div(
                 ui.div(
                     {"class": "historical-profile-comps-head"},
-                    ui.div(f"{D1_SEASON_LABEL} Player Comparisons", class_="col-title"),
+                    ui.div(ui.div(f"{D1_SEASON_LABEL} Player Comparisons", class_="col-title"), comparison_note()),
                     ui.div(
                         ui.input_checkbox(
                             "hist_modal_exclude_low_sample_current",
@@ -1919,7 +1935,7 @@ def make_similarity_compare_modal(
 
     subtitle = "Current comps profile view" if comparison_origin == "current" else "Historical comps profile view"
     return ui.modal(
-        body,
+        comparison_note(), body,
         title=ui.HTML(
             f"Similarity Comparison <b>\u00b7 {source_profile['player_name']}</b> "
             f"<span class=\"sub\" style=\"margin-left:10px;\">{subtitle}</span>"
@@ -2225,13 +2241,10 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
     if division_label == "D-I":
         attempts = sum(row.get(key, 0) for key in
                        ("rim_attempts_total", "mid_attempts_total", "three_attempts_total"))
-        retrieved = D1.get("retrieved_at")
-        local_stamp = retrieved.tz_convert("America/Los_Angeles") if retrieved is not None else None
-        stamp = f" · retrieved {local_stamp:%b %d, %Y} PT" if retrieved is not None else ""
         shot_note = ui.div(
-            f"Torvik{stamp} · {int(row.get('tracking_gp', row['gp']))} player games in Torvik totals. "
-            f"Shot zones and assisted % use {attempts:.0f} tracked attempts. "
-            "Exact game coverage is unavailable. Assisted % is the share of makes assisted in each zone.",
+            torvik_note("Shot mix, zone FG% and assisted %"),
+            f"The pie shows the share of {attempts:.0f} tracked attempts in each zone. "
+            "Assisted % is the share of makes assisted in each zone. Exact game coverage is unavailable.",
             class_="bar-note",
         )
     shot_profile_summary = [
@@ -2397,6 +2410,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                       bio_item("EPM", ratings["epm"] if ratings else "—", mono=True) if division_label == "D-I" else None),
                ui.div(
                    ui.div("Archetype", class_="col-title"),
+                   torvik_note("Classification and percentages") if division_label == "D-I" else None,
                    ui.div(
                        ui.div(ui.tags.b("Primary: "), f"{row['archetype_v2_primary_label']} ({format_weight_pct(row['archetype_v2_primary_weight'])})", class_="qual-note"),
                        ui.div(ui.tags.b("Secondary: "), f"{row['archetype_v2_secondary_label']} ({format_weight_pct(row['archetype_v2_secondary_weight'])})", class_="qual-note"),
@@ -2442,6 +2456,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                    ) if efficiency_statline else ui.div(),
                ),
                ui.div(source_note, class_="qual-note") if source_note else None,
+               torvik_note("AST'D FG%") if division_label == "D-I" else None,
                ui.div({"class": "statline", "id": season_panel_id, "style": "display:grid;"}, *season_statline),
                ui.div({"class": "statline", "id": eff_panel_id, "style": "display:none;"}, *efficiency_statline),
                ui.div("vs. League Average ",
@@ -2465,6 +2480,8 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                ui.div("Most Similar Players ",
                       ui.span(similarity_sub, class_="sub"),
                       class_="col-title"),
+               torvik_note("Current player similarity" if similarity_view == "current" else "Shot tracking for historical matches")
+               if division_label == "D-I" else None,
                ui.div(
                    ui.input_radio_buttons(
                        "modal_similarity_view",
@@ -2787,13 +2804,20 @@ if D1_PREVIEW_SNAPSHOT:
     TRITON_TRACKER_STORAGE_KEY += "_d1_preview"
 
 
-def watchlist_rows(player_ids):
+def watchlist_rows(player_ids, division_i, board):
     rows = []
     for pid in player_ids:
         if not isinstance(pid, str):
             continue
+        if ratings_watchlist_player(pid):
+            found = board.loc[board["ratings_id"].eq(pid)]
+            if len(found) == 1:
+                r = found.iloc[0].copy()
+                r["name"] = r["player_name"]
+                rows.append((pid, r, board, "D-I"))
+            continue
         if pid.startswith("d1"):
-            df_, div_ = d1_df, "D-I"
+            df_, div_ = division_i, "D-I"
         elif pid.startswith("d3"):
             df_, div_ = d3_df, "D-III"
         else:
@@ -2801,13 +2825,23 @@ def watchlist_rows(player_ids):
         row_ = df_[df_["id"] == pid]
         if row_.empty:
             continue
-        rows.append((pid, row_.iloc[0], df_, div_))
+        row = row_.iloc[0]
+        pool = board if div_ == "D-I" else df_
+        rows.append((pid, row, pool, div_))
     return sorted(rows, key=lambda x: (x[3], str(x[1]["name"])))
 
 
-def make_watchlist_radar(player_ids, stat_keys=None):
+def watchlist_stats(row):
+    def item(key, label, fmt=".1f"):
+        value = row[key]
+        return ui.div(ui.div(format(value, fmt) if pd.notna(value) else "—", class_="n"),
+                      ui.div(label, class_="l"), class_="wl-stat")
+    return ui.div(item("ppg", "PPG"), item("rpg", "RPG"), item("apg", "APG"),
+                  item("fg", "FG%", ".0%"), class_="wl-card-stats")
+
+
+def make_watchlist_radar(rows, stat_keys=None):
     fig = go.Figure()
-    rows = watchlist_rows(player_ids)
     stat_keys = DEFAULT_RADAR_STAT_KEYS if stat_keys is None else stat_keys
     stats = [RADAR_STAT_LOOKUP[key] for key in stat_keys if key in RADAR_STAT_LOOKUP]
 
@@ -2825,9 +2859,9 @@ def make_watchlist_radar(player_ids, stat_keys=None):
     theta_closed = theta + [theta[0]]
 
     for i, (_pid, r, df_, div_) in enumerate(rows):
-        values = [percentile_value(df_[col], r[col]) for _, col, _, _ in stats]
+        values = [percentile_value(df_[col], r[col]) if pd.notna(r[col]) else None for _, col, _, _ in stats]
         values_closed = values + [values[0]]
-        actual = [fmt.format(float(r[col])) for _, col, _, fmt in stats]
+        actual = [fmt.format(float(r[col])) if pd.notna(r[col]) else "—" for _, col, _, fmt in stats]
         actual_closed = actual + [actual[0]]
         labels = [label for _, _, label, _ in stats]
         labels_closed = labels + [labels[0]]
@@ -3023,6 +3057,7 @@ def make_sidebar(prefix, df, conferences):
                 ),
                 class_="sb-section-head",
             ),
+            torvik_note("Archetypes and scores"),
             ui.input_checkbox_group(
                 f"{prefix}_archetypes_v2",
                 None,
@@ -3058,6 +3093,7 @@ def make_sidebar(prefix, df, conferences):
     )
     shot_profile_filters = (
         ui.div(
+            torvik_note("Shot locations and assists") if prefix == "d1" else None,
             ui.div("Overall Assisted FG%", class_="sb-section-head"),
             ui.input_slider(f"{prefix}_assisted_fg_pct", None, min=assisted_fg_pct_min, max=assisted_fg_pct_max,
                             value=[assisted_fg_pct_min, assisted_fg_pct_max], step=0.01),
@@ -3892,6 +3928,12 @@ app_ui = ui.page_fluid(
                 font-family:var(--serif); font-size:16px; font-weight:600;
                 line-height:1.1; padding-right:28px;
             }
+            .snapshot-caption {
+                color:var(--ink-2); font: 12px/1.45 var(--sans); margin:4px 0 8px;
+                letter-spacing:normal; text-transform:none;
+            }
+            .snapshot-caption time { color:var(--ink); white-space:nowrap; }
+            .snapshot-caption span { cursor:help; }
             .wl-card-meta {
                 font-size:11px; color:var(--ink-2);
                 display:flex; gap:6px; align-items:center;
@@ -5027,6 +5069,16 @@ def server(input, output, session):
 
     @output
     @render.text
+    def watchlist_date():
+        return f"D-I box scores through {game_day(profile_data().iloc[0]['efficiency_through_date'])}"
+
+    @output
+    @render.text
+    def mold_header_date():
+        return f"Player Mold · Box scores through {game_day(profile_data().iloc[0]['efficiency_through_date'])}"
+
+    @output
+    @render.text
     def mold_data_note():
         return f"Daily box scores through {profile_data().iloc[0]['efficiency_through_date']} · {len(mold_pool()):,} matched players"
 
@@ -5289,8 +5341,11 @@ def server(input, output, session):
                 fig.add_trace(trace)
             fig.update_layout(layout)
 
+    def saved_rows(ids):
+        return watchlist_rows(ids, current_d1(), profile_data()) if ids else []
+
     def sync_radar_selection(player_ids):
-        available = [pid for pid, *_ in watchlist_rows(player_ids)]
+        available = [pid for pid, *_ in saved_rows(player_ids)]
         selected = [pid for pid in radar_selected.get() if pid in available][:2]
         for pid in available:
             if len(selected) >= 2:
@@ -5308,7 +5363,7 @@ def server(input, output, session):
         if not isinstance(stored, (list, tuple)):
             stored = []
         stored = {pid for pid in stored if isinstance(pid, str)}
-        restored = {pid for pid, *_ in watchlist_rows(stored)}
+        restored = {pid for pid, *_ in saved_rows(stored)}
         restored.update(pid for pid in stored if ratings_watchlist_player(pid))
         # Keep Division I saves that can reappear in a later snapshot.
         watchlist_unavailable.set({
@@ -5412,7 +5467,7 @@ def server(input, output, session):
     @reactive.event(input.toggle_watchlist)
     def _toggle_watchlist():
         pid = input.toggle_watchlist()
-        if not watchlist_rows([pid]):
+        if not saved_rows([pid]):
             return
         toggle_watchlist_player(pid)
         import random
@@ -5422,7 +5477,7 @@ def server(input, output, session):
     @reactive.event(input.ratings_watchlist_toggle)
     def _toggle_ratings_watchlist():
         pid = input.ratings_watchlist_toggle()
-        if ratings_watchlist_player(pid) or watchlist_rows([pid]):
+        if ratings_watchlist_player(pid) or saved_rows([pid]):
             toggle_watchlist_player(pid)
 
     # ── Legend dim (shared toggle_dim input across all three tabs) ────────
@@ -6659,7 +6714,7 @@ def server(input, output, session):
         return f"{n} player{'s' if n != 1 else ''}"
 
     def sync_radar_player_slots():
-        available = [pid for pid, *_ in watchlist_rows(watchlist.get())]
+        available = [pid for pid, *_ in saved_rows(watchlist.get())]
         selected = []
         for pid in (input.wl_radar_player_1(), input.wl_radar_player_2()):
             if pid and pid in available and pid not in selected:
@@ -6688,7 +6743,7 @@ def server(input, output, session):
     @output
     @render.ui
     def wl_radar_picker():
-        rows = watchlist_rows(watchlist.get())
+        rows = saved_rows(watchlist.get())
         if not rows:
             return ui.div({"class": "wl-radar-picker"})
 
@@ -6762,7 +6817,11 @@ def server(input, output, session):
                               style="color:var(--ink-3);max-width:280px;text-align:center;line-height:1.5")))
 
         cards = []
-        for pid, r, _, div_ in watchlist_rows(wl):
+        saved = saved_rows(wl)
+        ratings_rows = {pid: row for pid, row, _, _ in saved if ratings_watchlist_player(pid)}
+        for pid, r, _, div_ in saved:
+            if pid in ratings_rows:
+                continue
             pc_ = POS_COLOR.get(r["pos"], "#888")
             open_js = f"Shiny.setInputValue('wl_open_player','{pid}',{{priority:'event'}})"
             cards.append(
@@ -6785,15 +6844,8 @@ def server(input, output, session):
                         ui.span(r["team"]),
                         ui.span(f"· {r['cls']} · {div_}", style="color:var(--ink-3)"),
                         class_="wl-card-meta"),
-                    ui.div({"class": "wl-card-stats"},
-                           ui.div(ui.div(f"{r['ppg']:.1f}", class_="n"),
-                                  ui.div("PPG", class_="l"), class_="wl-stat"),
-                           ui.div(ui.div(f"{r['rpg']:.1f}", class_="n"),
-                                  ui.div("RPG", class_="l"), class_="wl-stat"),
-                           ui.div(ui.div(f"{r['apg']:.1f}", class_="n"),
-                                  ui.div("APG", class_="l"), class_="wl-stat"),
-                           ui.div(ui.div(f"{r['fg']*100:.0f}%", class_="n"),
-                                  ui.div("FG%", class_="l"), class_="wl-stat")),
+                    watchlist_stats(r),
+                    torvik_note("Season stats") if div_ == "D-I" and not r["daily_box"] else None,
                 ))
 
         ratings_players = [(pid, ratings_watchlist_player(pid)) for pid in wl]
@@ -6807,6 +6859,7 @@ def server(input, output, session):
                 ),
                 ui.div(name, class_="wl-card-name"),
                 ui.div(f"{team} · Ratings", class_="wl-card-meta"),
+                watchlist_stats(ratings_rows[pid]) if pid in ratings_rows else ui.div("Stats unavailable"),
                 class_="wl-card", style="cursor:default",
             ))
 
@@ -6824,7 +6877,7 @@ def server(input, output, session):
         req(input.active_tab() == "wl")
         selected = [pid for pid in radar_selected.get() if pid in watchlist.get()][:2]
         stats = [key for key in radar_stat_selected.get() if key in RADAR_STAT_LOOKUP]
-        return make_watchlist_radar(selected, stats)
+        return make_watchlist_radar(saved_rows(selected), stats)
 
 
 app = App(app_ui, server, static_assets=HERE / "www")
