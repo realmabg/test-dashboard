@@ -51,17 +51,16 @@ jobs:
         with:
           name: division-i-2027-preview
           path: ${{ runner.temp }}/candidate
-      - name: Publish D1 and matchup data together
+      - name: Publish Division I snapshot
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install pandas numpy
           python scripts/publish_division_i.py "$RUNNER_TEMP/candidate/division-i-2027.csv"
-          git add data/current/division-i-2027.csv www/matchup/matchup_data.json
+          git add data/current/division-i-2027.csv
           if git diff --cached --quiet; then
             exit 0
           fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "Refresh Division I players and matchup data"
+            commit -m "Refresh Division I players"
           git push origin HEAD:main
           gh workflow run rebuild-pages.yml --ref main

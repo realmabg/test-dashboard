@@ -96,6 +96,7 @@ def make_triton_tab(d1_df):
             ui.div(
                 {"class": "triton-header-card"},
                 ui.div("Player Mold", class_="triton-title"),
+                ui.div(ui.output_text("mold_data_note"), class_="triton-lede"),
                 ui.div(
                     "Adjust targets and weights to find players who fit your style of play. Meeting a target earns 70 points on that metric. Exceeding it can earn up to 100.",
                     class_="triton-lede",

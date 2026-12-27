@@ -1,12 +1,11 @@
-"""Validate the D1 candidate against production and build its Game Plan companion."""
+"""Validate the D1 candidate against production."""
 import csv
 from datetime import datetime
-import json
 from pathlib import Path
 import shutil
 import sys
 
-from build_matchup_data import build, OUT_PATH, SNAPSHOT
+SNAPSHOT = Path(__file__).resolve().parents[1] / "data/current/division-i-2027.csv"
 
 
 def read_snapshot(path):
@@ -42,7 +41,7 @@ def same_stats(old, new):
     return True
 
 
-def refresh(candidate, current=SNAPSHOT, matchup=OUT_PATH):
+def refresh(candidate, current=SNAPSHOT):
     old_time, old = read_snapshot(current)
     new_time, new = read_snapshot(candidate)
     if new_time <= old_time or same_stats(old, new):
@@ -55,14 +54,10 @@ def refresh(candidate, current=SNAPSHOT, matchup=OUT_PATH):
         raise ValueError("D1 feed lost teams")
     if sum(int(row["GP"]) for row in new.values()) < sum(int(row["GP"]) for row in old.values()):
         raise ValueError("D1 player appearances regressed")
-    data = build(candidate)
-    data["meta"]["source"] = f"data/current/{current.name} (Bart Torvik)"
-    if data["meta"]["teams"] < 300 or data["meta"]["teams"] != len({row["team"] for row in new.values()}):
-        raise ValueError("Incomplete Game Plan data")
-    payload = json.dumps(data, separators=(",", ":"), allow_nan=False)
-    matchup.write_text(payload, encoding="utf-8")
+    if len({row["team"] for row in new.values()}) < 300:
+        raise ValueError("Incomplete D1 team coverage")
     shutil.copyfile(candidate, current)
-    print(f"Prepared {len(new)} players and {len(data['rows'])} Game Plan profiles")
+    print(f"Prepared {len(new)} players")
 
 
 if __name__ == "__main__":

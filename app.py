@@ -16,6 +16,7 @@ from data_engine import (
     load_data,
     POS_COLOR, POS_LABEL, POSITIONS, CLASSES, height_str,
 )
+from pages.division_i.daily import daily_players
 from pages.division_i.core_v3 import score_current_players
 from pages.division_i.data import load_division_i
 from pages.division_i.view import make_division_i_tab, snapshot_note
@@ -32,7 +33,7 @@ from pages.triton_zone.scoring import (
 from pages.triton_zone.view import make_triton_tab
 from ratings.page.ratings_tab import (
     CSV_URL as RATINGS_CSV_URL, ratings_tab_server, ratings_tab_ui, ratings_watchlist_player,
-    ratings_detail, stat_box,
+    ratings_detail, stat_box, checked_snapshot, bundled_ratings, linked_profile_ids, projections_for_season,
 )
 
 HERE = Path(__file__).parent
@@ -616,7 +617,18 @@ add_archetype_columns([
     ("D-III", d3_df),
 ])
 
-TRITON_METRIC_SPREADS = build_triton_spreads(d1_df)
+# Keep the snapshot used by Core V3, shot tracking and similarity immutable.
+d1_roster = d1_df
+def initial_division_i():
+    feed = checked_snapshot(bundled_ratings())
+    projections = projections_for_season(D1_CURRENT_SEASON)
+    feed["profile_id"] = linked_profile_ids(list(zip(feed.player_name, feed.team)),
+        D1_CURRENT_SEASON, d1_roster, normalize_team_lookup_key, projections["names"] if projections else {})
+    return daily_players(d1_roster, feed)
+
+
+d1_df = initial_division_i()
+TRITON_METRIC_SPREADS = build_triton_spreads(d1_df.loc[d1_df.daily_box])
 add_triton_columns(d1_df, spreads=TRITON_METRIC_SPREADS)
 
 
@@ -2217,7 +2229,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         local_stamp = retrieved.tz_convert("America/Los_Angeles") if retrieved is not None else None
         stamp = f" · retrieved {local_stamp:%b %d, %Y} PT" if retrieved is not None else ""
         shot_note = ui.div(
-            f"Torvik{stamp} · {int(row['gp'])} player games in season totals. "
+            f"Torvik{stamp} · {int(row.get('tracking_gp', row['gp']))} player games in Torvik totals. "
             f"Shot zones and assisted % use {attempts:.0f} tracked attempts. "
             "Exact game coverage is unavailable. Assisted % is the share of makes assisted in each zone.",
             class_="bar-note",
@@ -2946,9 +2958,9 @@ def make_sidebar(prefix, df, conferences):
     h_min, h_max = slider_range("heightIn", 1)
     eligibility_min, eligibility_max = slider_range("eligibility", 1)
     has_bpm = pd.to_numeric(df["bpm"], errors="coerce").notna().any() if "bpm" in df.columns else False
-    has_porpag = pd.to_numeric(df["porpag"], errors="coerce").notna().any() if "porpag" in df.columns else False
+    has_epm = pd.to_numeric(df["epm"], errors="coerce").notna().any() if "epm" in df.columns else False
     bpm_min, bpm_max = slider_range("bpm", 0.1) if has_bpm else (0, 0)
-    porpag_min, porpag_max = slider_range("porpag", 0.1) if has_porpag else (0, 0)
+    epm_min, epm_max = slider_range("epm", 0.1) if has_epm else (0, 0)
     conf_choices = {c["conf"]: c["confName"]
                     for c in sorted(conferences, key=lambda x: x["confName"])}
     transfer_tag_choices = {
@@ -2986,12 +2998,18 @@ def make_sidebar(prefix, df, conferences):
                class_="sb-section")
         if has_bpm else ui.div()
     )
-    porpag_filter = (
-        ui.div(ui.div("PORPAG", class_="sb-section-head"),
-               ui.input_slider(f"{prefix}_porpag", None, min=porpag_min, max=porpag_max,
-                               value=[porpag_min, porpag_max], step=0.1),
+    rapm_filter = None
+    if prefix == "d1":
+        limits = slider_range("rapm", 0.1)
+        rapm_filter = ui.div(ui.div("RAPM", class_="sb-section-head"),
+            ui.input_slider("d1_rapm", None, min=limits[0], max=limits[1], value=list(limits), step=0.1),
+            class_="sb-section")
+    epm_filter = (
+        ui.div(ui.div("EPM", class_="sb-section-head"),
+               ui.input_slider(f"{prefix}_epm", None, min=epm_min, max=epm_max,
+                               value=[epm_min, epm_max], step=0.1),
                class_="sb-section")
-        if has_porpag else ui.div()
+        if has_epm else ui.div()
     )
     has_archetype_v2 = prefix == "d1" and "archetype_v2_primary_code" in df.columns
     archetype_v2_filter = (
@@ -3072,6 +3090,7 @@ def make_sidebar(prefix, df, conferences):
     return ui.div(
         {"class": "sidebar"},
         ui.div("Filters", class_="sb-title"),
+        ui.output_ui("d1_data_note") if prefix == "d1" else None,
         snapshot_note(D1["retrieved_at"]) if prefix == "d1" else None,
         low_sample_toggle,
         ui.div(ui.div("Search by name", class_="sb-section-head"),
@@ -3206,7 +3225,7 @@ def make_sidebar(prefix, df, conferences):
                class_="sb-section")
         if prefix == "d1" and "pf" in df.columns and pd.to_numeric(df["pf"], errors="coerce").notna().any() else ui.div(),
         bpm_filter,
-        porpag_filter,
+        epm_filter, rapm_filter,
         ui.div(ui.div("AST/TOV ratio", class_="sb-section-head"),
                ui.input_slider(f"{prefix}_ast_tov", None, min=ato_min, max=ato_max,
                                value=[ato_min, ato_max], step=0.1),
@@ -4981,9 +5000,36 @@ def server(input, output, session):
     watchlist = reactive.Value(set())
     modal_req = reactive.Value(None)
     profile_data = ratings_tab_server(
-        input, session, watchlist=watchlist, roster=d1_df, team_key=normalize_team_lookup_key,
+        input, session, watchlist=watchlist, roster=d1_roster, team_key=normalize_team_lookup_key,
         open_profile=lambda player_id: modal_req.set((player_id, object())),
     )
+    @reactive.calc
+    def current_d1():
+        return daily_players(d1_roster, profile_data())
+
+    @reactive.calc
+    def mold_pool():
+        players = current_d1()
+        return players.loc[players.daily_box]
+
+    @reactive.calc
+    def mold_spreads():
+        return build_triton_spreads(mold_pool())
+
+    @output
+    @render.ui
+    def d1_data_note():
+        meta = profile_data().iloc[0]
+        fallback = len(d1_roster) - len(mold_pool())
+        return ui.div(f"Ratings through {meta['through_date']} · Box scores through {meta['efficiency_through_date']}. "
+                      f"{fallback} players without matched box scores use Torvik stats.",
+                      class_="sb-snapshot-note")
+
+    @output
+    @render.text
+    def mold_data_note():
+        return f"Daily box scores through {profile_data().iloc[0]['efficiency_through_date']} · {len(mold_pool()):,} matched players"
+
     # Flipped once the browser has handed back its stored watchlist, so the
     # empty starting set is never written over what was already saved.
     watchlist_restored = reactive.Value(False)
@@ -5112,77 +5158,63 @@ def server(input, output, session):
         if selected not in row_ids:
             hist_selected.set(str(rows.iloc[0]["season_player_id"]))
 
-    def d1_home_view_active():
-        q = (input.d1_q() or "").strip()
-        transfer_tags = list(input.d1_transfer_tags() or [])
-        recruiting_tag = input.d1_recruiting_tag() or "none"
-        archetypes_v2 = list(input.d1_archetypes_v2() or [])
-        positions = list(input.d1_positions() or [])
-        classes = list(input.d1_classes() or [])
-        confs = list(input.d1_confs() or [])
-        teams = list(input.d1_team() or [])
+    # Use the same bounds for the control, the default check and the filter.
+    d1_ranges = [
+        ("d1_eligibility", "eligibility", 1),
+        ("d1_mpg", "mpg", 0.1),
+        ("d1_ppg_range", "ppg", 0.1),
+        ("d1_rpg_range", "rpg", 0.1),
+        ("d1_tov_range", "tov", 0.1),
+        ("d1_pf_range", "pf", 0.1),
+        ("d1_drb_range", "drb", 0.1),
+        ("d1_efg", "efg", 0.01),
+        ("d1_orb_pct", "orb_pct", 0.01),
+        ("d1_drb_pct", "drb_pct", 0.01),
+        ("d1_ast_pct", "ast_pct", 0.01),
+        ("d1_stl_pct", "stl_pct", 0.01),
+        ("d1_blk_pct", "blk_pct", 0.01),
+        ("d1_tp_range", "tp", 0.01),
+        ("d1_ft_range", "ft", 0.01),
+        ("d1_usg_range", "usg", 0.01),
+        ("d1_ftr_range", "ftr", 0.01),
+        ("d1_tov_pct_range", "tov_pct", 0.01),
+        ("d1_pf40_range", "pf_per_40", 0.1),
+        ("d1_three_share", "three_share", 0.01),
+        ("d1_rim_share", "rim_share", 0.01),
+        ("d1_mid_share", "mid_share", 0.01),
+        ("d1_assisted_fg_pct", "assisted_fg_pct", 0.01),
+        ("d1_rim_fg_pct", "rim_fg_pct", 0.01),
+        ("d1_mid_fg_pct", "mid_fg_pct", 0.01),
+        ("d1_rim_assisted_pct", "rim_assisted_pct", 0.01),
+        ("d1_mid_assisted_pct", "mid_assisted_pct", 0.01),
+        ("d1_three_assisted_pct", "three_assisted_pct", 0.01),
+        ("d1_apg_range", "apg", 0.1),
+        ("d1_bpm", "bpm", 0.1),
+        ("d1_rapm", "rapm", 0.1),
+        ("d1_epm", "epm", 0.1),
+        ("d1_spg_range", "spg", 0.1),
+        ("d1_bpg_range", "bpg", 0.1),
+        ("d1_ast_tov", "ast_tov", 0.1),
+        ("d1_height", "heightIn", 1),
+    ]
+    last_bounds = {name: default_slider_range(d1_df, col, step) for name, col, step in d1_ranges}
 
-        if any([
-            q,
-            transfer_tags,
-            recruiting_tag != "none",
-            archetypes_v2,
-            positions,
-            classes,
-            confs,
-            teams,
-            bool(input.d1_exclude_low_sample()),
-            bool(input.d1_exclude_unstable_archetypes()),
-            d1_sel.get() is not None,
-            bool(d1_dim.get()),
-        ]):
-            return False
-
-        def is_full_range(current, column, step):
-            lo, hi = default_slider_range(d1_df, column, step)
-            cur_lo, cur_hi = safe_range_input(current, d1_df, column, step)
-            return abs(float(cur_lo) - lo) < 1e-9 and abs(float(cur_hi) - hi) < 1e-9
-
-        return all([
-            is_full_range(input.d1_mpg(), "mpg", 0.1),
-            is_full_range(input.d1_ppg_range(), "ppg", 0.1),
-            is_full_range(input.d1_rpg_range(), "rpg", 0.1),
-            is_full_range(input.d1_tov_range(), "tov", 0.1),
-            is_full_range(input.d1_pf_range(), "pf", 0.1),
-            is_full_range(input.d1_drb_range(), "drb", 0.1),
-            is_full_range(input.d1_efg(), "efg", 0.01),
-            is_full_range(input.d1_orb_pct(), "orb_pct", 0.01),
-            is_full_range(input.d1_drb_pct(), "drb_pct", 0.01),
-            is_full_range(input.d1_ast_pct(), "ast_pct", 0.01),
-            is_full_range(input.d1_stl_pct(), "stl_pct", 0.01),
-            is_full_range(input.d1_blk_pct(), "blk_pct", 0.01),
-            is_full_range(input.d1_tp_range(), "tp", 0.01),
-            is_full_range(input.d1_ft_range(), "ft", 0.01),
-            is_full_range(input.d1_usg_range(), "usg", 0.01),
-            is_full_range(input.d1_ftr_range(), "ftr", 0.01),
-            is_full_range(input.d1_tov_pct_range(), "tov_pct", 0.01),
-            is_full_range(input.d1_pf40_range(), "pf_per_40", 0.1),
-            is_full_range(input.d1_three_share(), "three_share", 0.01),
-            is_full_range(input.d1_rim_share(), "rim_share", 0.01),
-            is_full_range(input.d1_mid_share(), "mid_share", 0.01),
-            is_full_range(input.d1_assisted_fg_pct(), "assisted_fg_pct", 0.01),
-            is_full_range(input.d1_rim_fg_pct(), "rim_fg_pct", 0.01),
-            is_full_range(input.d1_mid_fg_pct(), "mid_fg_pct", 0.01),
-            is_full_range(input.d1_rim_assisted_pct(), "rim_assisted_pct", 0.01),
-            is_full_range(input.d1_mid_assisted_pct(), "mid_assisted_pct", 0.01),
-            is_full_range(input.d1_three_assisted_pct(), "three_assisted_pct", 0.01),
-            is_full_range(input.d1_apg_range(), "apg", 0.1),
-            is_full_range(input.d1_bpm(), "bpm", 0.1),
-            is_full_range(input.d1_porpag(), "porpag", 0.1),
-            is_full_range(input.d1_spg_range(), "spg", 0.1),
-            is_full_range(input.d1_bpg_range(), "bpg", 0.1),
-            is_full_range(input.d1_ast_tov(), "ast_tov", 0.1),
-            is_full_range(input.d1_height(), "heightIn", 1),
-            tuple(safe_range_input(input.d1_eligibility(), d1_df, "eligibility", 1)) == (
-                *default_slider_range(d1_df, "eligibility", 1),
-            ),
-            float(input.d1_score_v2_min() or 0) == 0.0,
-        ])
+    @reactive.effect
+    def sync_d1_bounds():
+        players = current_d1()
+        for name, col, step in d1_ranges:
+            new = default_slider_range(players, col, step)
+            old = last_bounds[name]
+            if old == new:
+                continue
+            with reactive.isolate():
+                selected = input[name]()
+            if not selected or tuple(selected) == old:
+                selected = new
+            else:
+                selected = tuple(min(new[1], max(new[0], v)) for v in selected)
+            ui.update_slider(name, min=new[0], max=new[1], value=list(selected), session=session)
+            last_bounds[name] = new
 
     def d1_filters_are_default():
         q = (input.d1_q() or "").strip()
@@ -5209,54 +5241,17 @@ def server(input, output, session):
             return False
 
         def is_full_range(current, column, step):
-            lo, hi = default_slider_range(d1_df, column, step)
-            cur_lo, cur_hi = safe_range_input(current, d1_df, column, step)
+            lo, hi = default_slider_range(current_d1(), column, step)
+            cur_lo, cur_hi = safe_range_input(current, current_d1(), column, step)
             return abs(float(cur_lo) - lo) < 1e-9 and abs(float(cur_hi) - hi) < 1e-9
 
-        return all([
-            is_full_range(input.d1_mpg(), "mpg", 0.1),
-            is_full_range(input.d1_ppg_range(), "ppg", 0.1),
-            is_full_range(input.d1_rpg_range(), "rpg", 0.1),
-            is_full_range(input.d1_tov_range(), "tov", 0.1),
-            is_full_range(input.d1_pf_range(), "pf", 0.1),
-            is_full_range(input.d1_drb_range(), "drb", 0.1),
-            is_full_range(input.d1_efg(), "efg", 0.01),
-            is_full_range(input.d1_orb_pct(), "orb_pct", 0.01),
-            is_full_range(input.d1_drb_pct(), "drb_pct", 0.01),
-            is_full_range(input.d1_ast_pct(), "ast_pct", 0.01),
-            is_full_range(input.d1_stl_pct(), "stl_pct", 0.01),
-            is_full_range(input.d1_blk_pct(), "blk_pct", 0.01),
-            is_full_range(input.d1_tp_range(), "tp", 0.01),
-            is_full_range(input.d1_ft_range(), "ft", 0.01),
-            is_full_range(input.d1_usg_range(), "usg", 0.01),
-            is_full_range(input.d1_ftr_range(), "ftr", 0.01),
-            is_full_range(input.d1_tov_pct_range(), "tov_pct", 0.01),
-            is_full_range(input.d1_pf40_range(), "pf_per_40", 0.1),
-            is_full_range(input.d1_three_share(), "three_share", 0.01),
-            is_full_range(input.d1_rim_share(), "rim_share", 0.01),
-            is_full_range(input.d1_mid_share(), "mid_share", 0.01),
-            is_full_range(input.d1_assisted_fg_pct(), "assisted_fg_pct", 0.01),
-            is_full_range(input.d1_rim_fg_pct(), "rim_fg_pct", 0.01),
-            is_full_range(input.d1_mid_fg_pct(), "mid_fg_pct", 0.01),
-            is_full_range(input.d1_rim_assisted_pct(), "rim_assisted_pct", 0.01),
-            is_full_range(input.d1_mid_assisted_pct(), "mid_assisted_pct", 0.01),
-            is_full_range(input.d1_three_assisted_pct(), "three_assisted_pct", 0.01),
-            is_full_range(input.d1_apg_range(), "apg", 0.1),
-            is_full_range(input.d1_bpm(), "bpm", 0.1),
-            is_full_range(input.d1_porpag(), "porpag", 0.1),
-            is_full_range(input.d1_spg_range(), "spg", 0.1),
-            is_full_range(input.d1_bpg_range(), "bpg", 0.1),
-            is_full_range(input.d1_ast_tov(), "ast_tov", 0.1),
-            is_full_range(input.d1_height(), "heightIn", 1),
-            tuple(safe_range_input(input.d1_eligibility(), d1_df, "eligibility", 1)) == (
-                *default_slider_range(d1_df, "eligibility", 1),
-            ),
-            float(input.d1_score_v2_min() or 0) == 0.0,
-        ])
+        return float(input.d1_score_v2_min() or 0) == 0 and all(
+            is_full_range(input[name](), col, step) for name, col, step in d1_ranges
+        )
 
     def apply_d1_range_filter(df, current, column, step):
-        lo, hi = safe_range_input(current, d1_df, column, step)
-        default_lo, default_hi = default_slider_range(d1_df, column, step)
+        lo, hi = safe_range_input(current, current_d1(), column, step)
+        default_lo, default_hi = default_slider_range(current_d1(), column, step)
         if abs(float(lo) - default_lo) < 1e-9 and abs(float(hi) - default_hi) < 1e-9:
             return df
         return df[(df[column] >= lo) & (df[column] <= hi)]
@@ -5457,7 +5452,7 @@ def server(input, output, session):
         pid, _ = req
         wl = watchlist.get()
         if pid.startswith("d1"):
-            df_, la_, sf_, div_ = d1_df, d1_league_avg, d1_similar_to, "D-I"
+            df_, la_, sf_, div_ = current_d1(), d1_league_avg, d1_similar_to, "D-I"
         elif pid.startswith("d3"):
             df_, la_, sf_, div_ = d3_df, d3_league_avg, d3_similar_to, "D-III"
         else:
@@ -5700,7 +5695,8 @@ def server(input, output, session):
 
     @reactive.calc
     def d1_filtered():
-        d = d1_df.copy()
+        players = current_d1()
+        d = players.copy()
         if bool(input.d1_exclude_low_sample()):
             d = d[~d["low_sample_size"].fillna(False)]
         if bool(input.d1_exclude_unstable_archetypes()):
@@ -5716,51 +5712,12 @@ def server(input, output, session):
         if ps: d = d[d["pos"].isin(ps)]
         cs = list(input.d1_classes() or [])
         if cs: d = d[d["cls"].isin(cs)]
-        d = apply_d1_range_filter(d, input.d1_eligibility(), "eligibility", 1)
         xs = list(input.d1_confs() or [])
         if xs: d = d[d["conf"].isin(xs)]
         teams = list(input.d1_team() or [])
         if teams: d = d[d["team"].isin(teams)]
-        d = apply_d1_range_filter(d, input.d1_mpg(), "mpg", 0.1)
-        d = apply_d1_range_filter(d, input.d1_ppg_range(), "ppg", 0.1)
-        d = apply_d1_range_filter(d, input.d1_rpg_range(), "rpg", 0.1)
-        d = apply_d1_range_filter(d, input.d1_tov_range(), "tov", 0.1)
-        d = apply_d1_range_filter(d, input.d1_pf_range(), "pf", 0.1)
-        d = apply_d1_range_filter(d, input.d1_drb_range(), "drb", 0.1)
-        d = apply_d1_range_filter(d, input.d1_efg(), "efg", 0.01)
-        d = apply_d1_range_filter(d, input.d1_orb_pct(), "orb_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_drb_pct(), "drb_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_ast_pct(), "ast_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_stl_pct(), "stl_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_blk_pct(), "blk_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_tp_range(), "tp", 0.01)
-        d = apply_d1_range_filter(d, input.d1_ft_range(), "ft", 0.01)
-        d = apply_d1_range_filter(d, input.d1_usg_range(), "usg", 0.01)
-        d = apply_d1_range_filter(d, input.d1_ftr_range(), "ftr", 0.01)
-        d = apply_d1_range_filter(d, input.d1_tov_pct_range(), "tov_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_pf40_range(), "pf_per_40", 0.1)
-        d = apply_d1_range_filter(d, input.d1_three_share(), "three_share", 0.01)
-        d = apply_d1_range_filter(d, input.d1_rim_share(), "rim_share", 0.01)
-        d = apply_d1_range_filter(d, input.d1_mid_share(), "mid_share", 0.01)
-        d = apply_d1_range_filter(d, input.d1_assisted_fg_pct(), "assisted_fg_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_rim_fg_pct(), "rim_fg_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_mid_fg_pct(), "mid_fg_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_rim_assisted_pct(), "rim_assisted_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_mid_assisted_pct(), "mid_assisted_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_three_assisted_pct(), "three_assisted_pct", 0.01)
-        d = apply_d1_range_filter(d, input.d1_apg_range(), "apg", 0.1)
-        d = apply_d1_range_filter(d, input.d1_bpm(), "bpm", 0.1)
-        d = apply_d1_range_filter(d, input.d1_porpag(), "porpag", 0.1)
-        d = apply_d1_range_filter(d, input.d1_spg_range(), "spg", 0.1)
-        d = apply_d1_range_filter(d, input.d1_bpg_range(), "bpg", 0.1)
-        d = apply_d1_range_filter(d, input.d1_ast_tov(), "ast_tov", 0.1)
-        d = apply_d1_range_filter(d, input.d1_height(), "heightIn", 1)
-        if d.empty and d1_filters_are_default():
-            return d1_df.copy()
-        if d.empty and q:
-            name_matches = d1_df[d1_df["name"].str.lower().str.contains(q, na=False)]
-            if not name_matches.empty:
-                return name_matches
+        for name, col, step in d1_ranges:
+            d = apply_d1_range_filter(d, input[name](), col, step)
         return d
 
     @reactive.calc
@@ -5768,7 +5725,8 @@ def server(input, output, session):
         ids = set(d1_filtered()["id"])
         sid = d1_sel.get()
         if sid: ids.add(sid)
-        return d1_df[d1_df["id"].isin(ids)]
+        players = current_d1()
+        return players[players["id"].isin(ids)]
 
     @output
     @render.text
@@ -6197,16 +6155,17 @@ def server(input, output, session):
 
     @reactive.calc
     def triton_scored():
+        players = mold_pool()
         frame = compute_triton_frame(
-            d1_df, targets=triton_targets(), weights=triton_weights(),
-            spreads=TRITON_METRIC_SPREADS
+            players, targets=triton_targets(), weights=triton_weights(),
+            spreads=mold_spreads()
         )
-        special = compute_triton_special(d1_df, special_targets=triton_special_targets())
+        special = compute_triton_special(players, special_targets=triton_special_targets())
         keep = [
             "id", "name", "team", "conf", "confName", "pos", "cls",
             "heightIn", "mpg", "gp", "low_sample_size",
         ]
-        base = d1_df[[col for col in keep if col in d1_df.columns]].copy()
+        base = players[[col for col in keep if col in players.columns]].copy()
         return pd.concat([base, frame, special], axis=1)
 
     @reactive.calc

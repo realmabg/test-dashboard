@@ -50,3 +50,35 @@ assert "PORPAG" not in modal and "Torvik Shot Profile" in modal
 assert "tracked attempts" in modal and "nan vs avg" not in modal
 assert modal.count('class="stat-cell"') == 24
 print("Matched", len(linked), "of", len(ratings), "ratings to D-I profiles")
+
+# Joins must preserve the independently calculated archetypes and tracked attempts.
+import numpy as np
+from pages.division_i.daily import daily_players
+live = daily_players(app.d1_roster, ratings)
+matched = live.loc[live.daily_box].set_index("id")
+source = ratings.set_index("profile_id").loc[matched.index]
+assert len(matched) > .95 * len(live)
+assert "d1_epm" in ui and "d1_rapm" in ui and "d1_porpag" not in ui
+assert not (root / "www/matchup").exists()
+for col in live:
+    if col.startswith(("archetype_v2_", "arch_pca_", "pbp_")):
+        assert live[col].equals(app.d1_roster[col]), col
+for col, key, scale in [
+    ("ppg", "ppg", 1), ("bpm", "bpm", 1), ("epm", "epm", 1), ("rapm", "rapm", 1),
+    ("orb", "orpg", 1), ("drb", "drpg", 1), ("ftr", "actual_ftr", 100),
+    ("efg", "efg", 1), ("tp", "actual_three", 1), ("two_pct", "actual_two", 1),
+    ("three_share", "actual_share", 1), ("tov_pct", "actual_personal_tov", 100),
+    ("orb_pct", "actual_orb", 100), ("drb_pct", "actual_drb", 100),
+]:
+    np.testing.assert_allclose(matched[col], source[key] * scale, equal_nan=True, err_msg=col)
+np.testing.assert_allclose(matched.orb + matched.drb, matched.rpg)
+np.testing.assert_allclose(matched.mpg, source.bpm_minutes / source.bpm_games)
+score = app.compute_triton_frame(matched)
+assert score.triton_war.between(0, 100).all()
+assert not live.loc[~live.daily_box, "id"].isin(score.index).any()
+changed = ratings.copy()
+changed.loc[sample.name, "actual_three"] = .123
+updated = daily_players(app.d1_roster, changed).set_index("id")
+assert updated.loc[sample.profile_id, "tp"] == .123
+assert app.compute_triton_frame(updated.loc[matched.index]).at[sample.profile_id, "triton_val_three_pct"] == 12.3
+print("Verified daily stats and Player Mold inputs for", len(matched), "players")
