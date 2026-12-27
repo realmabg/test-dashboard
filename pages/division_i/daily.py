@@ -12,12 +12,25 @@ POINTS = dict(ftr="actual_ftr", orb_pct="actual_orb", drb_pct="actual_drb", ast_
               **{"3P_per_100_team_pos": "actual_three_freq"})
 
 
-def daily_players(roster, board):
-    result = roster.copy()
+def aligned_feed(roster, board):
     ids = board["profile_id"]
     valid = ids.notna() & ids.ne("") & ~ids.duplicated(keep=False)
     feed = board.loc[valid].set_index("profile_id").reindex(roster["id"])
-    feed.index = result.index
+    feed.index = roster.index
+    return feed
+
+
+def daily_stops(roster, feed):
+    """Retain the snapshot only for players without a verified daily value."""
+    stops = pd.to_numeric(feed["stops_per_40"], errors="coerce")
+    valid = feed["bpm_games"].gt(0) & feed["bpm_minutes"].gt(0) & np.isfinite(stops)
+    return stops.where(valid, roster["stops_per_40"])
+
+
+def daily_players(roster, board):
+    result = roster.copy()
+    feed = aligned_feed(roster, board)
+    result["stops_per_40"] = daily_stops(roster, feed)
     games = pd.to_numeric(feed["bpm_games"], errors="coerce")
     matched = games.gt(0) & feed["ppg"].notna()
     result["daily_box"] = matched

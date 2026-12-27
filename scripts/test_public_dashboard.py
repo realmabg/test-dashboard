@@ -117,3 +117,24 @@ assert (tracked.pbp_dunk_assisted <= tracked.rim_assisted_total).all()
 makes = tracked.pbp_rim_made + tracked.pbp_mid_made + tracked.pbp_three_made
 assists = tracked.pbp_rim_assisted + tracked.pbp_mid_assisted + tracked.pbp_three_assisted
 np.testing.assert_allclose(tracked.assisted_fg_pct, (assists / makes.replace(0, np.nan)).fillna(0))
+
+# A live Stops/40 refresh must reach comparisons and the same eight archetypes.
+stops = source["stops_per_40"]
+assert stops.notna().mean() > .99
+np.testing.assert_allclose(matched.loc[stops.notna(), "stops_per_40"], stops.dropna())
+pool_stops = app.HISTORICAL_CURRENT_POOL.set_index("id").stops_per_40
+np.testing.assert_allclose(pool_stops.reindex(stops.dropna().index), stops.dropna())
+eligible = matched.index[matched.archetype_v2_available & stops.notna() & matched.mpg.gt(15)]
+probe = eligible[:8]
+refresh = ratings.copy()
+refresh.loc[refresh.profile_id.isin(probe), "stops_per_40"] += 3
+rescored = app.players_with_daily_stops(refresh).set_index("id", drop=False)
+np.testing.assert_allclose(rescored.loc[probe, "stops_per_40"], stops.loc[probe] + 3)
+assert not np.allclose(rescored.loc[probe, app.ARCHETYPE_V2_ORDER], matched.loc[probe, app.ARCHETYPE_V2_ORDER])
+assert app._current_compare_profile_from_row(rescored.loc[probe[0]])["stops_per_40"] == stops.loc[probe[0]] + 3
+np.testing.assert_allclose(app.d1_roster.set_index("id").loc[probe, "stops_per_40"], stops.loc[probe])
+print("Verified daily Stops/40 for", stops.notna().sum(), "profiles, including archetype rescoring")
+updated_pool = app.comparison_data(rescored.reset_index(drop=True), "Dec 27, 2026")
+assert updated_pool["cache"] is not app.BUNDLED_COMPARISONS["cache"]
+np.testing.assert_allclose(updated_pool["pool"].set_index("id").loc[probe, "stops_per_40"], stops.loc[probe] + 3)
+assert "Dec 27, 2026" in str(app.make_triton_tracker_content([], updated_pool))

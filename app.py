@@ -16,7 +16,7 @@ from data_engine import (
     load_data,
     POS_COLOR, POS_LABEL, POSITIONS, CLASSES, height_str,
 )
-from pages.division_i.daily import daily_players
+from pages.division_i.daily import aligned_feed, daily_players, daily_stops
 from pages.division_i.core_v3 import score_current_players
 from pages.division_i.data import load_division_i
 from pages.division_i.view import make_division_i_tab, snapshot_note
@@ -60,7 +60,6 @@ TRITON_TRACKER_DEFAULT_IDEALS = [
     {"player_name": "Aniwaniwa Tait-Jones", "team": "UC San Diego", "year": 2025},
     {"player_name": "Jake Hall", "team": "New Mexico", "year": 2026},
 ]
-HISTORICAL_CURRENT_COMP_CACHE = {}
 LIVE_BUILD_STAMP = "Player Dashboard"
 
 
@@ -108,8 +107,8 @@ d3_league_avg = D3["league_avg"];  d3_similar_to = D3["similar_to"]
 D3_TOTAL      = len(d3_df)
 
 
-def build_historical_current_pool():
-    current_players = d1_df.copy()
+def build_historical_current_pool(players):
+    current_players = players.copy()
     current_players["name_key"] = current_players["name"].map(normalize_lookup_key)
     current_players["team_key"] = current_players["team"].map(normalize_lookup_key)
     current_players["team_key_robust"] = current_players["team"].map(normalize_team_lookup_key)
@@ -545,6 +544,16 @@ def make_shot_profile_pie_html(row, player_id):
     return ui.HTML("".join(svg_parts))
 
 
+def initial_feed(roster):
+    feed = checked_snapshot(bundled_ratings())
+    projections = projections_for_season(D1_CURRENT_SEASON)
+    feed["profile_id"] = linked_profile_ids(list(zip(feed.player_name, feed.team)),
+        D1_CURRENT_SEASON, roster, normalize_team_lookup_key, projections["names"] if projections else {})
+    return feed
+
+
+D1_INITIAL_FEED = initial_feed(d1_df)
+d1_df["stops_per_40"] = daily_stops(d1_df, aligned_feed(d1_df, D1_INITIAL_FEED))
 add_archetype_v2_columns(d1_df)
 
 
@@ -639,19 +648,32 @@ def shooting_note(label="", row=None):
                   ui.tags.time(game_day(day), datetime=day), class_="snapshot-caption")
 
 
+def players_with_daily_stops(feed):
+    players = daily_players(d1_roster, feed)
+    # Keep the existing archetype inputs except for the daily defensive rate.
+    # Rescore only changed rows, without mutating a different visitor's roster.
+    changed = ~np.isclose(players.stops_per_40, d1_roster.stops_per_40, equal_nan=True)
+    if changed.any():
+        updated = d1_roster.loc[changed].copy()
+        updated["stops_per_40"] = players.loc[changed, "stops_per_40"]
+        add_archetype_v2_columns(updated)
+        for key in updated:
+            if key in ARCHETYPE_V2_ORDER or key.startswith("archetype_v2_"):
+                players.loc[changed, key] = updated[key]
+    return players
+
+
 def initial_division_i():
-    feed = checked_snapshot(bundled_ratings())
-    projections = projections_for_season(D1_CURRENT_SEASON)
-    feed["profile_id"] = linked_profile_ids(list(zip(feed.player_name, feed.team)),
-        D1_CURRENT_SEASON, d1_roster, normalize_team_lookup_key, projections["names"] if projections else {})
+    feed = D1_INITIAL_FEED
     return daily_players(d1_roster, feed), game_day(feed.iloc[0]["efficiency_through_date"])
 
 
 d1_df, TRACKER_BOX_DAY = initial_division_i()
 
 
-def comparison_note():
-    return ui.div(ui.div(f"Comparison box scores through {TRACKER_BOX_DAY}", class_="snapshot-caption"),
+def comparison_note(comparisons=None):
+    day = comparisons["day"] if comparisons else TRACKER_BOX_DAY
+    return ui.div(ui.div(f"Comparison box scores through {day}", class_="snapshot-caption"),
                   shooting_note("Shot tracking"))
 TRITON_METRIC_SPREADS = build_triton_spreads(d1_df.loc[d1_df.daily_box])
 add_triton_columns(d1_df, spreads=TRITON_METRIC_SPREADS)
@@ -949,12 +971,12 @@ def triton_tracker_saved_ideals(saved_ids, seen=None):
     return ideals
 
 
-def similarity_beta_card(ideal, board_index: int):
+def similarity_beta_card(ideal, board_index: int, comparisons=None):
     row = similarity_beta_ideal_row(ideal)
     comps = historical_current_comps_for_player(
         row,
         n_comp=HISTORICAL_CURRENT_COMP_LIMIT,
-        exclude_low_sample=True,
+        exclude_low_sample=True, comparisons=comparisons,
     ) if row is not None else []
     ideal_name, ideal_meta = similarity_beta_ideal_header(row, ideal)
     rows = similarity_beta_rows(row, comps, board_index)
@@ -987,14 +1009,14 @@ def similarity_beta_card(ideal, board_index: int):
     )
 
 
-def make_similarity_beta_long_list_modal(source_id: str):
+def make_similarity_beta_long_list_modal(source_id: str, comparisons=None):
     row = historical_row_by_season_player_id(source_id)
     if row is None:
         return None
     comps = historical_current_comps_for_player(
         row,
         n_comp=25,
-        exclude_low_sample=True,
+        exclude_low_sample=True, comparisons=comparisons,
     )
     ideal_name, ideal_meta = similarity_beta_ideal_header(row, {})
     rows = similarity_beta_rows(row, comps, 0, compact=False, return_to="triton_tracker_long_list")
@@ -1005,7 +1027,7 @@ def make_similarity_beta_long_list_modal(source_id: str):
             ui.div(ideal_meta, class_="similarity-beta-ideal-meta"),
             class_="similarity-beta-long-head",
         ),
-        comparison_note(),
+        comparison_note(comparisons),
         similarity_beta_table_head(),
         ui.div({"class": "similarity-beta-table similarity-beta-table--long"}, *rows),
     )
@@ -1024,7 +1046,7 @@ def make_similarity_beta_tab():
     )
 
 
-def make_triton_tracker_content(saved_ids):
+def make_triton_tracker_content(saved_ids, comparisons=None):
     pinned_ideals = triton_tracker_default_ideals()
     saved_ideals = triton_tracker_saved_ideals(
         saved_ids,
@@ -1034,7 +1056,7 @@ def make_triton_tracker_content(saved_ids):
         ui.div(
             {"class": "similarity-beta-grid similarity-beta-grid--tracked"},
             *[
-                similarity_beta_card(ideal, i + len(pinned_ideals))
+                similarity_beta_card(ideal, i + len(pinned_ideals), comparisons)
                 for i, ideal in enumerate(saved_ideals)
             ],
         )
@@ -1054,7 +1076,7 @@ def make_triton_tracker_content(saved_ids):
                     "Choose a historical player to find similar players in Division I this season. Your selections stay in this tab.",
                     class_="similarity-beta-subtitle",
                 ),
-                comparison_note(),
+                comparison_note(comparisons),
             ),
         ),
         ui.div(
@@ -1065,7 +1087,7 @@ def make_triton_tracker_content(saved_ids):
         ui.div(
             {"class": "similarity-beta-grid"},
             *[
-                similarity_beta_card(ideal, i)
+                similarity_beta_card(ideal, i, comparisons)
                 for i, ideal in enumerate(pinned_ideals)
             ],
         ),
@@ -1430,8 +1452,13 @@ def _current_compare_profile_from_row(row):
     return profile
 
 
-HISTORICAL_CURRENT_POOL = build_historical_current_pool()
-HISTORICAL_CURRENT_SIMILARITY_NORMS = _build_similarity_norms(HISTORICAL_CURRENT_POOL)
+def comparison_data(players, day):
+    pool = build_historical_current_pool(players)
+    return dict(pool=pool, norms=_build_similarity_norms(pool), cache={}, day=day)
+
+
+BUNDLED_COMPARISONS = comparison_data(d1_df, TRACKER_BOX_DAY)
+HISTORICAL_CURRENT_POOL = BUNDLED_COMPARISONS["pool"]
 def _profile_from_neighbor_payload(payload, prefix: str, player_id: str = "", subtitle: str = "", year: int | None = None):
     profile = {
         "player_name": str(payload.get(f"{prefix}_name", "")).strip(),
@@ -1495,9 +1522,9 @@ def historical_current_comp_cards(
     row,
     *,
     exclude_low_sample: bool = False,
-    open_mode: str = "profile",
+    open_mode: str = "profile", comparisons=None,
 ):
-    comps = historical_current_comps_for_player(row, exclude_low_sample=exclude_low_sample)
+    comps = historical_current_comps_for_player(row, exclude_low_sample=exclude_low_sample, comparisons=comparisons)
     cards = []
     for comp in comps:
         badge_color = POS_COLOR.get(comp.get("pos", ""), "#888")
@@ -1531,14 +1558,14 @@ def historical_current_comp_cards(
     return cards
 
 
-def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, triton_tracker_ids=None):
+def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, triton_tracker_ids=None, comparisons=None):
     source_profile = historical_compare_profile_from_row(row)
     year = source_profile["year"]
     season = f"{int(year) - 1}–{int(year) % 100:02}" if np.isfinite(year) else "Unknown season"
     initial_current_comp_cards = historical_current_comp_cards(
         row,
         exclude_low_sample=exclude_low_sample,
-        open_mode="compare",
+        open_mode="compare", comparisons=comparisons,
     )
     triton_tracker_ids = set(triton_tracker_ids or [])
     row_id = str(row.get("season_player_id", "") or "").strip()
@@ -1664,7 +1691,7 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
             ui.div(
                 ui.div(
                     {"class": "historical-profile-comps-head"},
-                    ui.div(ui.div(f"{D1_SEASON_LABEL} Player Comparisons", class_="col-title"), comparison_note()),
+                    ui.div(ui.div(f"{D1_SEASON_LABEL} Player Comparisons", class_="col-title"), comparison_note(comparisons)),
                     ui.div(
                         ui.input_checkbox(
                             "hist_modal_exclude_low_sample_current",
@@ -1706,21 +1733,22 @@ def make_historical_profile_modal(row, *, exclude_low_sample: bool = False, trit
 def historical_current_comps_for_player(
     row,
     n_comp: int = HISTORICAL_CURRENT_COMP_LIMIT,
-    exclude_low_sample: bool = False,
+    exclude_low_sample: bool = False, comparisons=None,
 ):
+    comparisons = comparisons or BUNDLED_COMPARISONS
     cache_key = (
         str(row.get("season_player_id", "") or "").strip(),
         int(n_comp),
         bool(exclude_low_sample),
     )
     if cache_key[0]:
-        cached = HISTORICAL_CURRENT_COMP_CACHE.get(cache_key)
+        cached = comparisons["cache"].get(cache_key)
         if cached is not None:
             return [dict(comp) for comp in cached]
 
-    if HISTORICAL_CURRENT_POOL.empty:
+    if comparisons["pool"].empty:
         return []
-    pool = HISTORICAL_CURRENT_POOL.copy()
+    pool = comparisons["pool"].copy()
     if exclude_low_sample:
         pool = pool[pool["mpg"].fillna(0).ge(HISTORICAL_CURRENT_COMP_MIN_MPG)].copy()
         if pool.empty:
@@ -1736,7 +1764,7 @@ def historical_current_comps_for_player(
     if pool.empty:
         return []
 
-    pool = _apply_tier_similarity_distance(row, pool, HISTORICAL_CURRENT_SIMILARITY_NORMS)
+    pool = _apply_tier_similarity_distance(row, pool, comparisons["norms"])
     if pool.empty:
         return []
 
@@ -1770,7 +1798,7 @@ def historical_current_comps_for_player(
             }
         )
     if cache_key[0]:
-        HISTORICAL_CURRENT_COMP_CACHE[cache_key] = [dict(comp) for comp in comps]
+        comparisons["cache"][cache_key] = [dict(comp) for comp in comps]
     return comps
 
 
@@ -1793,6 +1821,7 @@ def make_similarity_compare_modal(
     comparison_origin: str = "historical",
     future_profile=None,
     return_source_id: str = "",
+    comparisons=None,
 ):
     profiles = [source_profile, target_profile]
     if future_profile and str(future_profile.get("player_name", "")).strip():
@@ -1946,7 +1975,7 @@ def make_similarity_compare_modal(
 
     subtitle = "Current comps profile view" if comparison_origin == "current" else "Historical comps profile view"
     return ui.modal(
-        comparison_note(), body,
+        comparison_note(comparisons), body,
         title=ui.HTML(
             f"Similarity Comparison <b>\u00b7 {source_profile['player_name']}</b> "
             f"<span class=\"sub\" style=\"margin-left:10px;\">{subtitle}</span>"
@@ -5058,7 +5087,14 @@ def server(input, output, session):
     )
     @reactive.calc
     def current_d1():
-        return daily_players(d1_roster, profile_data())
+        return players_with_daily_stops(profile_data())
+
+    @reactive.calc
+    def live_comparisons():
+        feed = profile_data()
+        if feed.iloc[0]["calculated_at"] == D1_INITIAL_FEED.iloc[0]["calculated_at"]:
+            return BUNDLED_COMPARISONS
+        return comparison_data(current_d1(), game_day(feed.iloc[0]["efficiency_through_date"]))
 
     @reactive.calc
     def mold_pool():
@@ -5462,7 +5498,7 @@ def server(input, output, session):
     @output
     @render.ui
     def triton_tracker_ui():
-        return make_triton_tracker_content(triton_tracker_ids.get())
+        return make_triton_tracker_content(triton_tracker_ids.get(), live_comparisons())
 
     # ── Watchlist toggle ──────────────────────────────────────────────────
     def toggle_watchlist_player(pid):
@@ -5580,7 +5616,7 @@ def server(input, output, session):
         source_id = str(payload.get("source_id", "")).strip()
         if not source_id:
             return
-        source_rows = d1_df[d1_df["id"] == source_id]
+        source_rows = current_d1().loc[lambda frame: frame.id.eq(source_id)]
         if source_rows.empty:
             return
         source_row = source_rows.iloc[0]
@@ -5589,7 +5625,7 @@ def server(input, output, session):
         future_profile = None
         if compare_mode == "current":
             target_id = str(payload.get("target_id", "")).strip()
-            target_rows = d1_df[d1_df["id"] == target_id]
+            target_rows = current_d1().loc[lambda frame: frame.id.eq(target_id)]
             if target_rows.empty:
                 return
             target_profile = _current_d1_compare_profile(target_rows.iloc[0])
@@ -5658,7 +5694,7 @@ def server(input, output, session):
                 source_profile,
                 target_profile,
                 compare_mode,
-                future_profile=future_profile,
+                future_profile=future_profile, comparisons=live_comparisons(),
             )
         )
 
@@ -6517,7 +6553,7 @@ def server(input, output, session):
             make_historical_profile_modal(
                 source_row,
                 exclude_low_sample=bool(hist_modal_exclude_low_sample_state.get()),
-                triton_tracker_ids=triton_tracker_ids.get(),
+                triton_tracker_ids=triton_tracker_ids.get(), comparisons=live_comparisons(),
             )
         )
 
@@ -6547,7 +6583,7 @@ def server(input, output, session):
         cards = historical_current_comp_cards(
             source_row,
             exclude_low_sample=exclude_low_sample,
-            open_mode="compare",
+            open_mode="compare", comparisons=live_comparisons(),
         )
         if not cards:
             return ui.div("No current-player comps are available for this profile yet.", class_="qual-note")
@@ -6564,7 +6600,7 @@ def server(input, output, session):
         source_row = historical_row_by_id(source_id)
         if source_row is None or not target_id:
             return
-        target_rows = d1_df[d1_df["id"].eq(target_id)]
+        target_rows = current_d1().loc[lambda frame: frame.id.eq(target_id)]
         if target_rows.empty:
             return
         source_profile = historical_compare_profile_from_row(source_row)
@@ -6577,6 +6613,7 @@ def server(input, output, session):
                 source_profile,
                 target_profile,
                 compare_origin,
+                comparisons=live_comparisons(),
                 return_source_id=source_id if compare_origin == "triton_tracker_long_list" else "",
             )
         )
@@ -6587,7 +6624,7 @@ def server(input, output, session):
         source_id = str(input.sim_beta_open_long_list() or "").strip()
         if not source_id:
             return
-        modal = make_similarity_beta_long_list_modal(source_id)
+        modal = make_similarity_beta_long_list_modal(source_id, live_comparisons())
         if modal is not None:
             ui.modal_show(modal)
 
@@ -6686,7 +6723,7 @@ def server(input, output, session):
         cards = historical_current_comp_cards(
             source_row,
             exclude_low_sample=exclude_low_sample,
-            open_mode="compare",
+            open_mode="compare", comparisons=live_comparisons(),
         )
         if not cards:
             return ui.div("No current-player comps are available for that historical profile yet.", class_="historical-empty")
