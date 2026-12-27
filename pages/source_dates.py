@@ -20,14 +20,15 @@ def source_date(label, value):
     )
 
 
-def dashboard_source_dates(division_i, division_ii_file, historical_season):
-    d1 = source_date("Shot tracking updated on", division_i)
+def dashboard_source_dates(division_i, division_ii_file, historical_season, shot_day=None):
+    d1 = (ui.span(f"Shot tracking through {game_day(shot_day)}") if shot_day else
+          source_date("Shot tracking updated on", division_i))
     d2 = "Division II · 2025–26 archive"
     d3 = "Division III · 2025–26 archive"
     archive = "Historical players through 2025–26"
     return {
         "ratings": [ui.output_ui("ratings_last_updated", inline=True)],
-        "d1": [source_date("Shot tracking and archetypes updated on", division_i)],
+        "d1": [d1, source_date(" · Archetypes updated on", division_i)],
         "d2": [d2],
         "d3": [d3],
         "sim-beta": [d1, archive],

@@ -628,6 +628,17 @@ def torvik_note(label=""):
                   class_="snapshot-caption")
 
 
+SHOT_DAY = d1_roster["shot_through"].max() if "shot_through" in d1_roster else ""
+
+
+def shooting_note(label="", row=None):
+    day = row.get("shot_through", "") if row is not None else SHOT_DAY
+    if not day:
+        return torvik_note(label)
+    return ui.div(f"{label} through " if label else "Shots through ",
+                  ui.tags.time(game_day(day), datetime=day), class_="snapshot-caption")
+
+
 def initial_division_i():
     feed = checked_snapshot(bundled_ratings())
     projections = projections_for_season(D1_CURRENT_SEASON)
@@ -641,7 +652,7 @@ d1_df, TRACKER_BOX_DAY = initial_division_i()
 
 def comparison_note():
     return ui.div(ui.div(f"Comparison box scores through {TRACKER_BOX_DAY}", class_="snapshot-caption"),
-                  torvik_note("Shot tracking"))
+                  shooting_note("Shot tracking"))
 TRITON_METRIC_SPREADS = build_triton_spreads(d1_df.loc[d1_df.daily_box])
 add_triton_columns(d1_df, spreads=TRITON_METRIC_SPREADS)
 
@@ -2242,9 +2253,11 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         attempts = sum(row.get(key, 0) for key in
                        ("rim_attempts_total", "mid_attempts_total", "three_attempts_total"))
         shot_note = ui.div(
-            torvik_note(),
+            shooting_note(row=row),
+            (f"NCAA play-by-play · {int(row['shot_games'])} games with attempts. "
+             if row.get("shot_through") else "Torvik snapshot. "),
             f"The pie shows the share of {attempts:.0f} tracked attempts in each zone. "
-            "Assisted % is the share of makes assisted in each zone. Exact game coverage is unavailable.",
+            "Assisted % is the share of makes assisted in each zone.",
             class_="bar-note",
         )
     shot_profile_summary = [
@@ -2456,7 +2469,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                    ) if efficiency_statline else ui.div(),
                ),
                ui.div(source_note, class_="qual-note") if source_note else None,
-               torvik_note("AST'D FG%") if division_label == "D-I" else None,
+               shooting_note("AST'D FG%", row) if division_label == "D-I" else None,
                ui.div({"class": "statline", "id": season_panel_id, "style": "display:grid;"}, *season_statline),
                ui.div({"class": "statline", "id": eff_panel_id, "style": "display:none;"}, *efficiency_statline),
                ui.div("vs. League Average ",
@@ -2468,7 +2481,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                       ui.tags.b("Tick", style="color:var(--ink-2)"),
                       " = league mean.", class_="bar-note"),
                ui.div(
-                   ui.div("Torvik Shot Profile" if division_label == "D-I" else "Shot Profile", ui.span("rate · fg% · assisted%", class_="sub"), class_="col-title"),
+                   ui.div("Shot Profile", ui.span("rate · fg% · assisted%", class_="sub"), class_="col-title"),
                    shot_note,
                    ui.div(
                        {"class": "shot-profile-shell"},
@@ -2480,7 +2493,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                ui.div("Most Similar Players ",
                       ui.span(similarity_sub, class_="sub"),
                       class_="col-title"),
-               torvik_note("Shot location data")
+               shooting_note("Shot location data", row)
                if division_label == "D-I" else None,
                ui.div(
                    ui.input_radio_buttons(
@@ -3093,7 +3106,7 @@ def make_sidebar(prefix, df, conferences):
     )
     shot_profile_filters = (
         ui.div(
-            torvik_note("Shot locations and assists") if prefix == "d1" else None,
+            shooting_note("Shot locations and assists") if prefix == "d1" else None,
             ui.div("Overall Assisted FG%", class_="sb-section-head"),
             ui.input_slider(f"{prefix}_assisted_fg_pct", None, min=assisted_fg_pct_min, max=assisted_fg_pct_max,
                             value=[assisted_fg_pct_min, assisted_fg_pct_max], step=0.01),
@@ -4935,7 +4948,7 @@ app_ui = ui.page_fluid(
                     *labels,
                 )
                 for tab, labels in dashboard_source_dates(
-                    D1.get("retrieved_at"), resolve_current_d2_schema_path().name, D1_CURRENT_SEASON,
+                    D1.get("retrieved_at"), resolve_current_d2_schema_path().name, D1_CURRENT_SEASON, SHOT_DAY,
                 ).items()
             ),
         ),
@@ -5060,7 +5073,7 @@ def server(input, output, session):
     @render.ui
     def d1_data_note():
         meta = profile_data().iloc[0]
-        return snapshot_note(meta["through_date"], meta["efficiency_through_date"], D1["retrieved_at"])
+        return snapshot_note(meta["through_date"], meta["efficiency_through_date"], D1["retrieved_at"], SHOT_DAY)
 
     @output
     @render.text

@@ -1,0 +1,65 @@
+name: Daily Division I shooting
+on:
+  schedule:
+    - cron: '45 9 * * *'
+      timezone: America/Los_Angeles
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: daily-shooting
+  cancel-in-progress: false
+
+jobs:
+  calculate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'pandas>=2.2,<3' pyarrow
+      - run: python -m unittest scripts.test_shooting
+      - name: Download season play-by-play and shot locations
+        run: |
+          base=https://github.com/sportsdataverse/sportsdataverse-data/releases/download
+          for tag in ncaa_mbb_team_ids ncaa_mbb_pbp ncaa_mbb_shots; do
+            curl -fsSL --retry 3 --max-time 150 "$base/$tag/${tag}_2027.parquet" -o "$RUNNER_TEMP/$tag.parquet"
+          done
+          curl -fsSL --retry 3 --max-time 150 "$base/espn_mens_college_basketball_pbp/play_by_play_2027.parquet" -o "$RUNNER_TEMP/espn.parquet"
+          python scripts/build_shooting.py "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: current-shooting
+          path: data/current/shooting-2027.csv
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: calculate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: current-shooting
+          path: data/current
+      - name: Publish changes and rebuild test dashboard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add data/current/shooting-2027.csv
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Refresh current D-I shooting'
+          git push origin HEAD:main
+          gh workflow run rebuild-pages.yml --ref main

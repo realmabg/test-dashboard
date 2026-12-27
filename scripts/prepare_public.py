@@ -10,7 +10,7 @@ patterns = [
     "app.py", "data_engine.py", "archetype_process_explainer.md", "www/styles.css",
     "current_d2_all_players_10mpg_dashboard_schema.csv", "d3_data_cleaned.csv",
 
-    "data/current/division-i-2027.csv", "data/historical/d1_historical_player_index.csv.gz",
+    "data/current/division-i-2027.csv", "data/current/shooting-2027.csv", "data/historical/d1_historical_player_index.csv.gz",
     "pages/__init__.py", "pages/source_dates.py", "pages/division_i/*.*",
     "pages/triton_zone/*.*", "pages/historical_players/*.*", "ratings/__init__.py",
     "ratings/daily/efficiency.py", "ratings/page/*.*", "ratings/projections/__init__.py",

@@ -46,7 +46,7 @@ detail = ratings_detail(ratings, sample)
 modal = str(app.make_detail_modal(sample.profile_id, profiles, app.d1_league_avg,
     app.d1_similar_to, "D-I", set(), profile_data=ratings))
 assert detail["source"] in modal and detail["epm"] in modal
-assert "PORPAG" not in modal and "Torvik Shot Profile" in modal
+assert "PORPAG" not in modal and "Shot Profile" in modal
 assert "tracked attempts" in modal and "nan vs avg" not in modal
 assert modal.count('class="stat-cell"') == 24
 print("Matched", len(linked), "of", len(ratings), "ratings to D-I profiles")
@@ -99,9 +99,21 @@ import pandas as pd
 stamp = pd.Timestamp("2026-12-27T02:44:03Z")
 assert game_day("2027-01-03") == "Jan 3, 2027"
 assert "Ratings through Dec 25, 2026 · Box scores through Dec 23, 2026 * Shot tracking and archetypes updated on Dec 26, 2026" in str(snapshot_note("2026-12-25", "2026-12-23", stamp))
-assert modal.count("Updated on <time") >= 2
-assert "Shot location data updated on" in modal and "Torvik data retrieved" not in modal
-assert "Shot locations and assists updated on" in ui
+assert "Updated on <time" in modal
+assert ("Shot location data through" in modal or "Shot location data updated on" in modal) and "Torvik data retrieved" not in modal
+assert "Shot locations and assists through" in ui
 tracker = str(app.make_triton_tracker_content([]))
-assert "Comparison box scores through" in tracker and "Shot tracking updated on" in tracker
+assert "Comparison box scores through" in tracker and "Shot tracking through" in tracker
 print("Watchlist refresh and source label checks passed")
+
+# Dunks are a detail within rim shooting, never another attempt or assist.
+tracked = app.d1_roster
+assert tracked.shot_through.ne("").sum() > 3000
+assert tracked.rim_made_total.equals(tracked.pbp_rim_made)
+assert tracked.rim_missed_total.equals(tracked.pbp_rim_missed)
+assert tracked.rim_assisted_total.equals(tracked.pbp_rim_assisted)
+assert (tracked.pbp_dunk_made <= tracked.rim_made_total).all()
+assert (tracked.pbp_dunk_assisted <= tracked.rim_assisted_total).all()
+makes = tracked.pbp_rim_made + tracked.pbp_mid_made + tracked.pbp_three_made
+assists = tracked.pbp_rim_assisted + tracked.pbp_mid_assisted + tracked.pbp_three_assisted
+np.testing.assert_allclose(tracked.assisted_fg_pct, (assists / makes.replace(0, np.nan)).fillna(0))

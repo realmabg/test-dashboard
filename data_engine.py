@@ -712,6 +712,12 @@ def load_d1_data(
     # Low-sample flag for default D-I filtering and player detail warnings.
     df["low_sample_size"] = (df["mpg"] < 10) | (df["gp"] < 5)
 
+    if snapshot_season == 2027:
+        from pages.division_i.shooting import apply_shooting
+        apply_shooting(raw, csv_path)
+        df["shot_through"] = raw["shot_through"]
+        df["shot_games"] = raw["shot_games"]
+
     # Zone-level raw shooting shares and percentages from the D-I source.
     df["rim_share"] = n("rim_share")
     df["mid_share"] = n("mid_share")
@@ -735,10 +741,10 @@ def load_d1_data(
     df["pbp_dunk_missed"] = n("pbp_dunk_missed")
     df["pbp_dunk_assisted"] = n("pbp_dunk_assisted")
 
-    # Treat dunks as part of the rim bucket for assisted-rate summaries.
-    df["rim_made_total"] = df["pbp_rim_made"] + df["pbp_dunk_made"]
-    df["rim_missed_total"] = df["pbp_rim_missed"] + df["pbp_dunk_missed"]
-    df["rim_assisted_total"] = df["pbp_rim_assisted"] + df["pbp_dunk_assisted"]
+    # The 2027 shot feed and Torvik both include dunks in rim counts.
+    df["rim_made_total"] = df["pbp_rim_made"]
+    df["rim_missed_total"] = df["pbp_rim_missed"]
+    df["rim_assisted_total"] = df["pbp_rim_assisted"]
     df["rim_attempts_total"] = df["rim_made_total"] + df["rim_missed_total"]
     df["mid_attempts_total"] = df["pbp_mid_made"] + df["pbp_mid_missed"]
     df["three_attempts_total"] = df["pbp_three_made"] + df["pbp_three_missed"]
