@@ -619,12 +619,12 @@ add_archetype_columns([
 
 # Keep the snapshot used by Core V3, shot tracking and similarity immutable.
 d1_roster = d1_df
-def torvik_note(label):
+
+
+def torvik_note(label=""):
     pulled = D1["retrieved_at"].tz_convert("America/Los_Angeles")
-    return ui.div(f"{label} · Torvik data retrieved ",
-                  ui.tags.time(game_day(pulled), datetime=pulled.date().isoformat()),
-                  ui.span(" ⓘ", title="Updated separately from daily ratings. The exact game cutoff is unavailable.",
-                          tabindex="0", **{"aria-label": "Updated separately from daily ratings"}),
+    prefix = f"{label} updated on " if label else "Updated on "
+    return ui.div(prefix, ui.tags.time(game_day(pulled), datetime=pulled.date().isoformat()),
                   class_="snapshot-caption")
 
 
@@ -2242,7 +2242,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
         attempts = sum(row.get(key, 0) for key in
                        ("rim_attempts_total", "mid_attempts_total", "three_attempts_total"))
         shot_note = ui.div(
-            torvik_note("Shot mix, zone FG% and assisted %"),
+            torvik_note(),
             f"The pie shows the share of {attempts:.0f} tracked attempts in each zone. "
             "Assisted % is the share of makes assisted in each zone. Exact game coverage is unavailable.",
             class_="bar-note",
@@ -2410,7 +2410,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                       bio_item("EPM", ratings["epm"] if ratings else "—", mono=True) if division_label == "D-I" else None),
                ui.div(
                    ui.div("Archetype", class_="col-title"),
-                   torvik_note("Classification and percentages") if division_label == "D-I" else None,
+                   torvik_note() if division_label == "D-I" else None,
                    ui.div(
                        ui.div(ui.tags.b("Primary: "), f"{row['archetype_v2_primary_label']} ({format_weight_pct(row['archetype_v2_primary_weight'])})", class_="qual-note"),
                        ui.div(ui.tags.b("Secondary: "), f"{row['archetype_v2_secondary_label']} ({format_weight_pct(row['archetype_v2_secondary_weight'])})", class_="qual-note"),
@@ -2480,7 +2480,7 @@ def make_detail_modal(player_id, df, league_avg, similar_to_fn, division_label, 
                ui.div("Most Similar Players ",
                       ui.span(similarity_sub, class_="sub"),
                       class_="col-title"),
-               torvik_note("Current player similarity" if similarity_view == "current" else "Shot tracking for historical matches")
+               torvik_note("Shot location data")
                if division_label == "D-I" else None,
                ui.div(
                    ui.input_radio_buttons(
@@ -3057,7 +3057,7 @@ def make_sidebar(prefix, df, conferences):
                 ),
                 class_="sb-section-head",
             ),
-            torvik_note("Archetypes and scores"),
+            torvik_note(),
             ui.input_checkbox_group(
                 f"{prefix}_archetypes_v2",
                 None,
@@ -3932,7 +3932,6 @@ app_ui = ui.page_fluid(
                 letter-spacing:normal; text-transform:none;
             }
             .snapshot-caption time { color:var(--ink); white-space:nowrap; }
-            .snapshot-caption span { cursor:help; }
             .wl-card-meta {
                 font-size:11px; color:var(--ink-2);
                 display:flex; gap:6px; align-items:center;
@@ -5076,7 +5075,7 @@ def server(input, output, session):
     @output
     @render.text
     def mold_data_note():
-        return f"Daily box scores through {profile_data().iloc[0]['efficiency_through_date']} · {len(mold_pool()):,} matched players"
+        return f"Daily box scores through {game_day(profile_data().iloc[0]['efficiency_through_date'])} · {len(mold_pool()):,} matched players"
 
     # Flipped once the browser has handed back its stored watchlist, so the
     # empty starting set is never written over what was already saved.

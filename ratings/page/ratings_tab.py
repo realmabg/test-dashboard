@@ -282,7 +282,7 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
         meta = current.iloc[0]
         timestamp = pd.to_datetime(meta.get("calculated_at"), utc=True, errors="coerce")
         through = meta.get("efficiency_through_date") if daily_efficiency(current) else None
-        efficiency = f" · Efficiency through {through}" if through else " · Daily efficiency unavailable"
+        efficiency = f" · Efficiency through {game_day(through)}" if through else " · Daily efficiency unavailable"
         if pd.notna(timestamp):
             local = timestamp.tz_convert("America/Los_Angeles")
             return ui.TagList(
@@ -290,7 +290,7 @@ def ratings_tab_server(input, session, *, watchlist, roster, team_key, open_prof
                 ui.tags.time(local.strftime("%b %d, %Y, %I:%M %p PT"), datetime=timestamp.isoformat()),
                 efficiency,
             )
-        return f"Ratings games through {meta['through_date']}{efficiency}"
+        return f"Ratings games through {game_day(meta['through_date'])}{efficiency}"
 
     @render.ui
     def ratings_status():
@@ -681,8 +681,8 @@ def ratings_detail(frame, player):
         value, avg = values(key)
         if pd.notna(value):
             bars.append((label, value, avg, maximum, lambda v, f=fmt: format(v, f)))
-    source = (f"Ratings through {player['through_date']} · "
-              f"Box scores through {player['efficiency_through_date']}")
+    source = (f"Ratings through {game_day(player['through_date'])} · "
+              f"Box scores through {game_day(player['efficiency_through_date'])}")
     return dict(season=season, efficiency=efficiency, bars=bars, source=source,
                 games=number("bpm_games", ".0f"), mpg=f"{mpg.loc[player.name]:.1f}" if pd.notna(mpg.loc[player.name]) else "—",
                 epm=number("epm", "+.1f"), bpm=number("bpm", "+.1f"), rapm=number("rapm", "+.1f"))

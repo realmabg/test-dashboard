@@ -93,7 +93,15 @@ for pid in (sample.profile_id, changed.loc[sample.name, "ratings_id"]):
     assert len(rows) == 1 and "123.4" in str(app.watchlist_stats(rows[0][1]))
     trace = app.make_watchlist_radar(rows, ["ppg", "rpg", "apg"]).data[0]
     assert trace.r[0] == 100 and trace.customdata[0][1] == "123.4"
-assert "Classification and percentages" in modal and "Shot mix, zone FG%" in modal
-assert "Current player similarity" in modal and "Torvik data retrieved" in modal
-assert "Comparison box scores through" in str(app.make_triton_tracker_content([]))
+from pages.source_dates import game_day
+from pages.division_i.view import snapshot_note
+import pandas as pd
+stamp = pd.Timestamp("2026-12-27T02:44:03Z")
+assert game_day("2027-01-03") == "Jan 3, 2027"
+assert "Ratings through Dec 25, 2026 · Box scores through Dec 23, 2026 * Shot tracking and archetypes updated on Dec 26, 2026" in str(snapshot_note("2026-12-25", "2026-12-23", stamp))
+assert modal.count("Updated on <time") >= 2
+assert "Shot location data updated on" in modal and "Torvik data retrieved" not in modal
+assert "Shot locations and assists updated on" in ui
+tracker = str(app.make_triton_tracker_content([]))
+assert "Comparison box scores through" in tracker and "Shot tracking updated on" in tracker
 print("Watchlist refresh and source label checks passed")
