@@ -3127,7 +3127,6 @@ def make_sidebar(prefix, df, conferences):
         {"class": "sidebar"},
         ui.div("Filters", class_="sb-title"),
         ui.output_ui("d1_data_note") if prefix == "d1" else None,
-        snapshot_note(D1["retrieved_at"]) if prefix == "d1" else None,
         low_sample_toggle,
         ui.div(ui.div("Search by name", class_="sb-section-head"),
                ui.input_text(f"{prefix}_q", None, placeholder="e.g. Marcus Jackson"),
@@ -5062,10 +5061,7 @@ def server(input, output, session):
     @render.ui
     def d1_data_note():
         meta = profile_data().iloc[0]
-        fallback = len(d1_roster) - len(mold_pool())
-        return ui.div(f"Ratings through {meta['through_date']} · Box scores through {meta['efficiency_through_date']}. "
-                      f"{fallback} players without matched box scores use Torvik stats.",
-                      class_="sb-snapshot-note")
+        return snapshot_note(meta["through_date"], meta["efficiency_through_date"], D1["retrieved_at"])
 
     @output
     @render.text

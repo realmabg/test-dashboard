@@ -10,10 +10,10 @@ def make_division_i_tab(sidebar, content):
     )
 
 
-def snapshot_note(retrieved_at):
-    local_time = retrieved_at.tz_convert("America/Los_Angeles")
+def snapshot_note(ratings_day, box_day, retrieved_at):
+    local_day = retrieved_at.tz_convert("America/Los_Angeles").date().isoformat()
     return ui.div(
-        "Shot tracking and archetypes update separately from daily ratings. Torvik data retrieved ",
-        ui.tags.time(local_time.strftime("%a, %b %d, %Y · %I:%M %p PT"), datetime=local_time.isoformat()),
+        f"Ratings through {ratings_day} · Box scores through {box_day} "
+        f"* Shot tracking and archetypes updated on {local_day}",
         class_="sb-snapshot-note",
     )
